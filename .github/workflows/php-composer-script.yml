@@ -63,7 +63,7 @@ on:
       php-version:
         description: PHP version to install
         type: string
-        default: '8.2'
+        default: '8.4'
       php-extensions:
         description: PHP extensions to install
         type: string
