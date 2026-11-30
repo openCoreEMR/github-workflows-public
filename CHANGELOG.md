@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.4.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.3.0...1.4.0) (2026-11-30)
+
+
+### Features
+
+* **php-composer-script:** default php-version to 8.4 ([3c993bb](https://github.com/openCoreEMR/github-workflows-public/commit/3c993bb6c455930f2473e9ddd4c7e8197ee7e02d))
+* **php-tests:** default the PHP matrix to ["8.4","8.5"] ([b212868](https://github.com/openCoreEMR/github-workflows-public/commit/b2128687e17b2736bd256e4b14e0fbc86ad0c841))
+
 ## [1.3.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.2.5...1.3.0) (2026-11-24)
 
 
