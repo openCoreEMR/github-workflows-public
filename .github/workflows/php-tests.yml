@@ -21,7 +21,7 @@
 #       permissions:
 #         contents: read
 #
-# To enable coverage collection on PHP 8.2 and upload the HTML report:
+# To enable coverage collection on PHP 8.4 and upload the HTML report:
 #
 #   jobs:
 #     test:
@@ -29,7 +29,7 @@
 #       permissions:
 #         contents: read
 #       with:
-#         coverage-php-version: '8.2'
+#         coverage-php-version: '8.4'
 #
 # Tests depend on too many runtime assets (templates, SQL, config,
 # fixtures) to safely enumerate via a paths filter. Don't add one.
@@ -41,7 +41,7 @@ on:
       php-versions:
         description: JSON array of PHP versions to test
         type: string
-        default: '["8.2","8.3","8.4","8.5"]'
+        default: '["8.4","8.5"]'
       php-extensions:
         description: PHP extensions to install
         type: string
