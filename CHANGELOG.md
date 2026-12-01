@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.4.1](https://github.com/openCoreEMR/github-workflows-public/compare/1.4.0...1.4.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **deps:** bump openCoreEMR/release-please-action ([6bb52b0](https://github.com/openCoreEMR/github-workflows-public/commit/6bb52b07aafd944aa1e3844504efadc3850a2c5e))
+
 ## [1.4.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.3.0...1.4.0) (2026-11-30)
 
 
