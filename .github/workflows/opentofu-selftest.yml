@@ -3,10 +3,12 @@
 # their own PR before release. `pull_request` has no `paths:` so the check can
 # be required (see the stanza in opentofu.yml).
 #
-# The `scripts` job pulls the `run:` blocks of two steps out of opentofu.yml by
-# step name (so it tests the real text, not a copy) and runs them against
-# scratch inputs: the conflict-marker step must fail on real markers and pass
-# on clean files, and the OpenTofu-files guard must fail on an empty directory.
+# The `scripts` job pulls `run:` blocks out of opentofu.yml by step name (so it
+# tests the real text, not a copy) and runs them against scratch inputs: the
+# conflict-marker step must fail on real markers and pass on clean files, the
+# OpenTofu-files guard must fail on an empty directory, the OIDC guard must
+# fail without a token URL, and the private-source rewrite must cover both
+# GitHub SSH forms and be removed again.
 name: opentofu-selftest
 
 on:
@@ -134,3 +136,61 @@ jobs:
           expect 1 "$scratch/empty" 'empty directory fails'
           expect 1 "$scratch/other" 'directory without OpenTofu files fails'
           expect 0 tests/opentofu 'fixture module passes'
+
+      - name: OIDC guard fails without id-token permission
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/oidc.XXXXXX")
+          script="$scratch/step.sh"
+          yq '.jobs.opentofu.steps[] | select(.name == "Check for an OIDC token") | .run' \
+            .github/workflows/opentofu.yml > "$script"
+          [ -s "$script" ] || { echo 'could not extract the OIDC guard'; exit 1; }
+
+          rc=0
+          env -u ACTIONS_ID_TOKEN_REQUEST_URL bash -e "$script" || rc=$?
+          [ "$rc" -eq 1 ] || { echo "FAIL: guard exited $rc without a token URL, wanted 1"; exit 1; }
+          echo 'ok: guard fails without a token URL'
+          ACTIONS_ID_TOKEN_REQUEST_URL='https://example.invalid/token' bash -e "$script"
+          echo 'ok: guard passes with a token URL'
+
+      # The real token comes from octo-sts, whose trust policy admits only
+      # released tags of opentofu.yml, so a PR cannot mint one. This checks
+      # the git config the token step writes and removes, with a fake token
+      # and a scratch HOME.
+      - name: SSH source rewrite covers both forms and is removed
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/rewrite.XXXXXX")
+          # Usage: extract <step name> <output file>
+          extract() {
+            step="$1" yq '.jobs.opentofu.steps[] | select(.name == strenv(step)) | .run' \
+              .github/workflows/opentofu.yml > "$2"
+            [ -s "$2" ] || { echo "could not extract step: $1"; exit 1; }
+          }
+          extract 'Rewrite GitHub SSH sources to https' "$scratch/rewrite.sh"
+          extract 'Remove the module source token from git config' "$scratch/remove.sh"
+          export HOME="$scratch/home" MODULE_TOKEN=fake-token
+          mkdir "$HOME"
+
+          # Usage: expect_url <source> <wanted url>
+          expect_url() {
+            local got
+            got=$(git ls-remote --get-url "$1")
+            if [ "$got" != "$2" ]; then
+              echo "FAIL: $1 resolved to $got, wanted $2"
+              exit 1
+            fi
+            echo "ok: $1 -> $got"
+          }
+
+          bash -e "$scratch/rewrite.sh"
+          expect_url git@github.com:openCoreEMR/tfm-oce-x.git https://x-access-token:fake-token@github.com/openCoreEMR/tfm-oce-x.git
+          expect_url ssh://git@github.com/openCoreEMR/tfm-oce-x.git https://x-access-token:fake-token@github.com/openCoreEMR/tfm-oce-x.git
+          expect_url https://github.com/openCoreEMR/public.git https://github.com/openCoreEMR/public.git
+
+          bash -e "$scratch/remove.sh"
+          if grep -q fake-token "$HOME/.gitconfig"; then
+            echo 'FAIL: the token is still in the global git config'
+            exit 1
+          fi
+          expect_url git@github.com:openCoreEMR/tfm-oce-x.git git@github.com:openCoreEMR/tfm-oce-x.git
