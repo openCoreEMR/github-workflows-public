@@ -30,10 +30,31 @@
 # `~1.10.0`, matches modules that pin `required_version = "~> 1.10.0"`;
 # override it when a module's constraint moves.
 #
-# `tofu init` downloads modules even with `-backend=false`, and this workflow
-# has no SSH key or token input, so for now module sources must be fetchable
-# without credentials (public registry or `https://` sources, not private
-# `git@github.com:` ones).
+# `tofu init` downloads modules even with `-backend=false`. A module whose
+# sources are private org repositories (`git@github.com:openCoreEMR/...` or
+# `git::ssh://git@github.com/openCoreEMR/...`) sets `private-module-sources`
+# and grants `id-token: write` alongside `contents: read`:
+#
+#     opentofu:
+#       uses: openCoreEMR/github-workflows-public/.github/workflows/opentofu.yml@<tag>
+#       permissions:
+#         contents: read
+#         id-token: write
+#       with:
+#         private-module-sources: true
+#
+# The job then trades its GitHub OIDC token at the org's octo-sts for a
+# read-only token, under the `ci-tofu-modules` trust policy in
+# openCoreEMR/.github, and rewrites GitHub SSH URLs to https with it for
+# `tofu init`. That policy lists the repositories the token reads and admits
+# this workflow only at a release tag, so call it at a tag, not a branch or
+# SHA; a new private module source joins the policy's list first.
+#
+# The job declares no `permissions:` of its own and runs with exactly what the
+# calling job grants. A reusable job cannot exceed its caller, and GitHub
+# checks that when the run starts, even for a job an `if:` would skip, so a
+# job-level `id-token: write` here would fail every caller that grants only
+# `contents: read`.
 #
 # The conflict-marker step scans every tracked file in the repo, not just
 # `working-directory`: `tofu fmt` only notices markers in OpenTofu files, so a
@@ -55,19 +76,29 @@ on:
         description: Runner label
         type: string
         default: ubuntu-latest
+      private-module-sources:
+        description: >-
+          Fetch private openCoreEMR module sources with an octo-sts token. The
+          calling job must also grant `id-token: write`.
+        type: boolean
+        default: false
 
 jobs:
   opentofu:
     name: Check OpenTofu module
     runs-on: ${{ inputs.runs-on }}
-    permissions:
-      contents: read
+    # No `permissions:` here on purpose: see the header comment.
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # Nothing here pushes. A persisted GITHUB_TOKEN would also become an
+          # http extraheader for github.com, which git prefers over the
+          # URL-embedded module token below.
+          persist-credentials: false
 
       # Repo-wide on purpose, so it overrides the working-directory default.
       # Markers are anchored at line start in their exact 7-character forms
@@ -114,8 +145,51 @@ jobs:
       - name: tofu fmt
         run: tofu fmt -check -recursive
 
+      # Without `id-token: write` from the caller, octo-sts/action fails with a
+      # less direct message. Static message: it never echoes an input.
+      - name: Check for an OIDC token
+        if: inputs.private-module-sources
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo '::error title=No OIDC token::private-module-sources is set, but the calling job does not grant id-token: write. Add it to the calling job permissions, next to contents: read.'
+            exit 1
+          fi
+          echo 'OIDC token available.'
+
+      # Read-only, and only for the repositories the `ci-tofu-modules` policy
+      # in openCoreEMR/.github lists. The action revokes it when the job ends.
+      - name: Get module source token
+        if: inputs.private-module-sources
+        id: module-token
+        uses: octo-sts/action@v1.1.1
+        with:
+          scope: ${{ github.repository_owner }}
+          identity: ci-tofu-modules
+          domain: octo-sts-227113956955.us-central1.run.app
+
+      # Module sources are written `git@github.com:owner/repo.git`, which
+      # tofu turns into `ssh://git@github.com/owner/repo.git`, or written in
+      # that ssh:// form directly; cover both. The token reaches git through
+      # env, never through interpolation into the script.
+      - name: Rewrite GitHub SSH sources to https
+        if: inputs.private-module-sources
+        id: rewrite
+        env:
+          MODULE_TOKEN: ${{ steps.module-token.outputs.token }}
+        run: |
+          git config --global url."https://x-access-token:${MODULE_TOKEN}@github.com/".insteadOf 'ssh://git@github.com/'
+          git config --global --add url."https://x-access-token:${MODULE_TOKEN}@github.com/".insteadOf 'git@github.com:'
+
       - name: tofu init
         run: tofu init -backend=false
+
+      # Only `tofu init` fetches modules, so drop the token before validate and
+      # test run the module's code.
+      - name: Remove the module source token from git config
+        if: always() && steps.rewrite.outcome == 'success'
+        env:
+          MODULE_TOKEN: ${{ steps.module-token.outputs.token }}
+        run: git config --global --remove-section "url.https://x-access-token:${MODULE_TOKEN}@github.com/"
 
       - name: tofu validate
         run: tofu validate

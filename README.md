@@ -18,7 +18,7 @@ When invoking these reusable workflows, the **caller** must declare the permissi
 | `conventional-pr-title.yml` | `pull-requests: read` |
 | `dclint.yml` | `contents: read` |
 | `hadolint.yml` | `contents: read` |
-| `opentofu.yml` | `contents: read` |
+| `opentofu.yml` | `contents: read`; also `id-token: write` with `private-module-sources: true` |
 | `php-composer-script.yml` | `contents: read` |
 | `php-tests.yml` | `contents: read` |
 | `release-please-reusable.yml` | `contents: write`, `pull-requests: write` |
@@ -112,7 +112,7 @@ Known limits:
 
 - A line of exactly `=======` (for example a setext Markdown heading underline below a 7-character title) fails the conflict-marker check.
 - A guard step fails the run when `working-directory` contains no `.tf`, `.tofu`, `.tf.json` or `.tofu.json` file, because `tofu init`, `validate` and `test` all exit 0 on an empty directory.
-- `tofu init` downloads modules even with `-backend=false`, and the workflow has no SSH key or token input, so for now module sources must be fetchable without credentials (public registry or `https://` sources, not private `git@github.com:` ones).
+- `tofu init` downloads modules even with `-backend=false`. Without `private-module-sources`, module sources must be fetchable without credentials (public registry or public `https://` sources).
 
 Path filters belong in the caller (see above); the header comment of the workflow has the recommended stanza. Do not put `paths:` on the caller's `pull_request`, or a skipped run leaves a required check missing.
 
@@ -123,5 +123,10 @@ Inputs:
 | `tofu-version`      | string | `~1.10.0`       | OpenTofu version or semver range, as accepted by setup-opentofu. The default matches `required_version = "~> 1.10.0"`. |
 | `working-directory` | string | `.`             | Directory containing the module, relative to the repo root                                                   |
 | `runs-on`           | string | `ubuntu-latest` | Runner label                                                                                                 |
+| `private-module-sources` | boolean | `false` | Fetch private org module sources (`git@github.com:` or `ssh://git@github.com/`) with an octo-sts token. The calling job must also grant `id-token: write`. |
 
-This repo tests the workflow with `opentofu-selftest.yml`, which calls it against the mocked fixture module in `tests/opentofu/` (a `mock_provider` test, so no credentials and no real resources) on every PR to `main`. Its `scripts` job also extracts the conflict-marker and OpenTofu-files steps' `run:` blocks from `opentofu.yml` with `yq` and runs them against scratch repos, so a regression in either script fails the PR.
+Private module sources: a module that calls private org modules sets `private-module-sources: true`, and its calling job grants `id-token: write` next to `contents: read` (the header comment has the stanza). Before `tofu init`, the job trades its GitHub OIDC token at the org's octo-sts for an `oce-ci-bot` token, under the `ci-tofu-modules` trust policy in openCoreEMR/.github, and rewrites `git@github.com:` and `ssh://git@github.com/` to https with that token. It removes the rewrite from git config once `tofu init` finishes, so `validate` and `test` run without it. The policy grants `contents: read` on the module repositories it lists, and admits this workflow only at a release tag, so callers must pin a tag. A module that starts calling a private module not on that list needs it added to the policy first. Dependabot runs work too: they get no secrets, but they do get an OIDC token.
+
+The job declares no `permissions:` of its own, so it runs with exactly what the calling job grants. GitHub checks a reusable job's permissions against its caller when the run starts, even for a job an `if:` would skip, so a job-level `id-token: write` would break every caller that grants only `contents: read`.
+
+This repo tests the workflow with `opentofu-selftest.yml`, which calls it against the mocked fixture module in `tests/opentofu/` (a `mock_provider` test, so no credentials and no real resources) on every PR to `main`. Its `scripts` job also extracts the `run:` blocks of the conflict-marker, OpenTofu-files, OIDC-guard, and private-source rewrite steps from `opentofu.yml` with `yq` and runs them against scratch inputs, so a regression in any of them fails the PR. The selftest cannot mint a real module token: the trust policy admits only release tags of `opentofu.yml`, and a PR run is not one.
