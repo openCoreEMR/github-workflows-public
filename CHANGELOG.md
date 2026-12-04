@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.5.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.4.1...1.5.0) (2026-12-04)
+
+
+### Features
+
+* **opentofu:** add private-module-sources input for octo-sts ([6bb8d62](https://github.com/openCoreEMR/github-workflows-public/commit/6bb8d6298363737c6e37e766935e7efe38aa7b14))
+
 ## [1.4.1](https://github.com/openCoreEMR/github-workflows-public/compare/1.4.0...1.4.1) (2026-12-01)
 
 
