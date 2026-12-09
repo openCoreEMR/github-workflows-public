@@ -17,13 +17,16 @@ change: a contract changes only when the rest of its output does. A contract
 that did not change keeps its file untouched, so its recorded commit stays
 the one the repository last reviewed.
 
-The workflow turns the changed files into one pull request, and the
+`check` rewrites the changed files and writes a plan. `publish` commits them
+through the GitHub API to one pull request branch: on top of the open pull
+request's branch when there is one, so commits pushed there stay, and the
 repository's own tests decide whether the change breaks anything.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
@@ -31,10 +34,11 @@ import os
 import re
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -50,13 +54,15 @@ INJECTED_KEYS = frozenset({"source", "fetched"})
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 INPUT_KEY_RE = re.compile(r"^[a-z][A-Za-z0-9]*$")
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
-# Delimits the multi-line outputs in GITHUB_OUTPUT.
-OUTPUT_DELIMITER = "VENDOR_CONTRACTS_EOF"
+API_TIMEOUT_S = 30
+REGULAR_FILE_MODE = "100644"
 
 logger = logging.getLogger("vendor_contracts")
 
 Fetcher = Callable[[str], bytes]
 HeadResolver = Callable[[str], str]
+# (method, path, payload) -> the decoded JSON answer, or None when it has no body.
+Api = Callable[[str, str, Mapping[str, object] | None], object]
 
 
 class ManifestError(ValueError):
@@ -65,6 +71,35 @@ class ManifestError(ValueError):
 
 class FetchError(RuntimeError):
     """An upstream source could not be read."""
+
+
+class ExtractError(ValueError):
+    """A jq filter did not produce exactly one JSON document."""
+
+
+class ApiError(RuntimeError):
+    """The GitHub API refused a call."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"GitHub API {status}: {message}")
+        self.status = status
+
+
+class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuse a redirect off https, which would let a network attacker supply the contract."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise FetchError(f"{req.full_url} redirected off https to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -151,6 +186,10 @@ def parse_inputs(value: object, where: str) -> tuple[tuple[str, SourceSpec], ...
                 f"{where}: input `{key}` must be a jq name other than source/fetched"
             )
         inputs.append((key, parse_source(spec, f"{where} input {key}")))
+    # Each input also binds $<key>Source; jq keeps the first of two equal names.
+    generated = {f"{key}Source" for key, _ in inputs}
+    if clash := sorted(generated & {key for key, _ in inputs}):
+        raise ManifestError(f"{where}: input names {clash} collide with $<input>Source")
     return tuple(inputs)
 
 
@@ -196,9 +235,10 @@ def parse_manifest(document: object) -> tuple[Contract, ...]:
 def resolve(spec: SourceSpec, heads: HeadResolver) -> Source:
     if spec.github is not None and spec.path is not None:
         sha = heads(spec.github)
+        path = urllib.parse.quote(spec.path, safe="/")
         return Source(
-            url=f"{GITHUB_RAW}/{spec.github}/{sha}/{spec.path}",
-            permalink=f"https://github.com/{spec.github}/blob/{sha}/{spec.path}",
+            url=f"{GITHUB_RAW}/{spec.github}/{sha}/{path}",
+            permalink=f"https://github.com/{spec.github}/blob/{sha}/{path}",
         )
     if spec.url is not None:
         return Source(url=spec.url, permalink=spec.url)
@@ -249,13 +289,18 @@ def recut(
             input_file.write_bytes(fetch(input_source.url))
             inputs.append((key, input_file, input_source))
         output = run_jq(root / contract.extract, source_file, source, inputs, today)
+    try:
+        json.loads(output)
+    except json.JSONDecodeError as error:
+        raise ExtractError(f"{contract.extract} must print one JSON document: {error}") from error
     return output, source
 
 
-def _without(document: object, keys: frozenset[str]) -> object:
+def _canonical(document: object, keys: frozenset[str]) -> str:
+    """Serialize without the injected keys, so true and 1 differ but key order does not."""
     if isinstance(document, dict):
-        return {key: value for key, value in document.items() if key not in keys}
-    return document
+        document = {key: value for key, value in document.items() if key not in keys}
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
 
 
 def has_changed(contract: Contract, old: bytes | None, new: bytes) -> bool:
@@ -268,13 +313,14 @@ def has_changed(contract: Contract, old: bytes | None, new: bytes) -> bool:
     except json.JSONDecodeError:
         return True
     keys = contract.injected_keys()
-    return _without(old_document, keys) != _without(json.loads(new), keys)
+    return _canonical(old_document, keys) != _canonical(json.loads(new), keys)
 
 
 def pinned_path(root: Path, contract: Contract) -> Path:
-    path = (root / contract.pinned).resolve()
-    if not path.is_relative_to(root.resolve()):
-        raise ManifestError(f"{contract.name}: `{contract.pinned}` leaves the repository")
+    """Refuse a symlink anywhere in the path: the commit would name the link, not its target."""
+    path = root.resolve() / contract.pinned
+    if path.resolve() != path:
+        raise ManifestError(f"{contract.name}: `{contract.pinned}` goes through a symlink")
     return path
 
 
@@ -285,9 +331,8 @@ def check(
     report = Report()
     for contract in contracts:
         try:
-            path = pinned_path(root, contract)
-            new, source = recut(contract, root, fetch, heads, today)
-        except (FetchError, ManifestError, OSError, subprocess.SubprocessError) as error:
+            change = check_one(contract, root, fetch, heads, today)
+        except (FetchError, ValueError, OSError, subprocess.SubprocessError) as error:
             detail = (
                 error.stderr.decode(errors="replace")
                 if isinstance(error, subprocess.CalledProcessError)
@@ -296,15 +341,27 @@ def check(
             report.errors.append((contract.name, f"{error} {detail}".strip()))
             logger.error("Could not re-cut a contract", extra={"contract": contract.name})
             continue
-        old = path.read_bytes() if path.exists() else None
-        if has_changed(contract, old, new):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(new)
-            report.changes.append(Change(contract.name, contract.pinned, source.permalink))
+        if change is not None:
+            report.changes.append(change)
     return report
 
 
+def check_one(
+    contract: Contract, root: Path, fetch: Fetcher, heads: HeadResolver, today: str
+) -> Change | None:
+    path = pinned_path(root, contract)
+    new, source = recut(contract, root, fetch, heads, today)
+    old = path.read_bytes() if path.exists() else None
+    if not has_changed(contract, old, new):
+        return None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(new)
+    return Change(contract.name, contract.pinned, source.permalink)
+
+
 def http_fetcher(token: str | None) -> Fetcher:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects)
+
     def fetch(url: str) -> bytes:
         if urllib.parse.urlsplit(url).scheme != "https":
             raise FetchError(f"refusing to fetch {url}: not https")
@@ -316,7 +373,7 @@ def http_fetcher(token: str | None) -> Fetcher:
                 headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(url, headers=headers)  # noqa: S310 - https checked above
         try:
-            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as response:  # noqa: S310
+            with opener.open(request, timeout=FETCH_TIMEOUT_S) as response:
                 body: bytes = response.read(MAX_SOURCE_BYTES + 1)
         except OSError as error:
             raise FetchError(f"{url}: {error}") from error
@@ -342,26 +399,6 @@ def head_resolver(fetch: Fetcher) -> HeadResolver:
     return resolve_head
 
 
-def pr_body(report: Report) -> str:
-    lines = [
-        (
-            "Upstream changed vendor contracts this repository pins. The vendor-contracts"
-            " workflow re-cut them from upstream; nobody edited them by hand."
-        ),
-        "",
-        (
-            "This repository's tests decide whether the change breaks anything. When they"
-            " pass and the diff needs no code change, merge it. Otherwise push the fix to"
-            " this branch."
-        ),
-        "",
-    ]
-    lines += [
-        f"- `{change.name}`: `{change.pinned}` from {change.permalink}" for change in report.changes
-    ]
-    return "\n".join(lines)
-
-
 def summary(report: Report, total: int) -> str:
     lines = [
         f"Checked {total} vendor contracts: {len(report.changes)} changed,"
@@ -373,50 +410,178 @@ def summary(report: Report, total: int) -> str:
     return "\n".join(lines) + "\n"
 
 
-def outputs(report: Report) -> str:
-    paths = "\n".join(str(change.pinned) for change in report.changes)
-    names = ", ".join(change.name for change in report.changes)
+def change_list(changes: Sequence[Change]) -> str:
     return "\n".join(
+        f"- `{change.name}`: `{change.pinned}` from {change.permalink}" for change in changes
+    )
+
+
+def pr_body(changes: Sequence[Change]) -> str:
+    return "\n\n".join(
         [
-            f"changed={'true' if report.changes else 'false'}",
-            f"errors={len(report.errors)}",
-            f"names={names}",
-            f"paths<<{OUTPUT_DELIMITER}",
-            paths,
-            OUTPUT_DELIMITER,
-            f"body<<{OUTPUT_DELIMITER}",
-            pr_body(report),
-            OUTPUT_DELIMITER,
-            "",
+            "Upstream changed vendor contracts this repository pins. The vendor-contracts"
+            " workflow re-cut them from upstream; nobody edited them by hand.",
+            "This repository's tests decide whether the change breaks anything. When they"
+            " pass and the diff needs no code change, merge it. Otherwise push the fix to"
+            " this branch: later runs add their commits on top of it.",
+            change_list(changes),
         ]
     )
 
 
-def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
-    parser.add_argument(
-        "--manifest", required=True, type=Path, help="The manifest, converted to JSON"
-    )
-    parser.add_argument(
-        "--root", default=Path(), type=Path, help="The calling repository's checkout"
-    )
-    parser.add_argument(
-        "--today", default=datetime.now(UTC).date().isoformat(), help="UTC date for $fetched"
-    )
-    parser.add_argument("--github-output", type=Path, help="Append step outputs here")
-    parser.add_argument("--summary", type=Path, help="Append a Markdown summary here")
-    return parser.parse_args(argv)
+def title(prefix: str, changes: Sequence[Change]) -> str:
+    return f"{prefix}: re-cut {', '.join(change.name for change in changes)} from upstream"
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    logging.basicConfig(level=logging.INFO)
-    args = parse_args(argv)
+def _move_branch(api: Api, repository: str, branch: str, sha: str) -> None:
+    """Point a branch with no open pull request at a fresh commit, creating it if missing."""
+    ref = f"/repos/{repository}/git/refs/heads/{branch}"
+    try:
+        api("GET", ref, None)
+    except ApiError as error:
+        if error.status != 404:
+            raise
+        api("POST", f"/repos/{repository}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+        return
+    api("PATCH", ref, {"sha": sha, "force": True})
+
+
+def publish(
+    changes: Sequence[Change],
+    root: Path,
+    api: Api,
+    *,
+    repository: str,
+    branch: str,
+    base: str,
+    parent: str,
+    pr: int | None,
+    title_prefix: str,
+    reviewers: Sequence[str] = (),
+) -> int:
+    """Commit the changed files onto `parent` and point the pull request at it.
+
+    With an open pull request, `parent` is its branch head and the ref moves only
+    forward, so a push made since the checkout fails this step instead of being lost.
+    """
+    if not changes:
+        raise ValueError("nothing to publish")
+    entries = []
+    for change in changes:
+        content = base64.b64encode((root / change.pinned).read_bytes()).decode()
+        blob = api(
+            "POST", f"/repos/{repository}/git/blobs", {"content": content, "encoding": "base64"}
+        )
+        entries.append(
+            {
+                "path": str(change.pinned),
+                "mode": REGULAR_FILE_MODE,
+                "type": "blob",
+                "sha": _sha(blob),
+            }
+        )
+    parent_commit = api("GET", f"/repos/{repository}/git/commits/{parent}", None)
+    tree_sha = _sha(_field(parent_commit, "tree"))
+    tree = api("POST", f"/repos/{repository}/git/trees", {"base_tree": tree_sha, "tree": entries})
+    message = f"{title(title_prefix, changes)}\n\n{change_list(changes)}\n"
+    commit = api(
+        "POST",
+        f"/repos/{repository}/git/commits",
+        {"message": message, "tree": _sha(tree), "parents": [parent]},
+    )
+    if pr is not None:
+        api(
+            "PATCH",
+            f"/repos/{repository}/git/refs/heads/{branch}",
+            {"sha": _sha(commit), "force": False},
+        )
+        comment = f"A later run re-cut more contracts:\n\n{change_list(changes)}"
+        api("POST", f"/repos/{repository}/issues/{pr}/comments", {"body": comment})
+        return pr
+    _move_branch(api, repository, branch, _sha(commit))
+    created = api(
+        "POST",
+        f"/repos/{repository}/pulls",
+        {
+            "title": title(title_prefix, changes),
+            "head": branch,
+            "base": base,
+            "body": pr_body(changes),
+        },
+    )
+    number = _field(created, "number")
+    if not isinstance(number, int):
+        raise ApiError(0, "the new pull request has no number")
+    if reviewers:
+        api(
+            "POST",
+            f"/repos/{repository}/pulls/{number}/requested_reviewers",
+            {"reviewers": list(reviewers)},
+        )
+    return number
+
+
+def _field(document: object, key: str) -> object:
+    if not isinstance(document, dict) or key not in document:
+        raise ApiError(0, f"the answer has no `{key}`")
+    return document[key]
+
+
+def _sha(document: object) -> str:
+    sha = _field(document, "sha")
+    if not isinstance(sha, str):
+        raise ApiError(0, "the answer's `sha` is not a string")
+    return sha
+
+
+def github_api(token: str) -> Api:
+    opener = urllib.request.build_opener(_HttpsOnlyRedirects)
+
+    def call(method: str, path: str, payload: Mapping[str, object] | None) -> object:
+        data = None if payload is None else json.dumps(payload).encode()
+        request = urllib.request.Request(  # noqa: S310 - a fixed https origin
+            f"{GITHUB_API}{path}",
+            data=data,
+            method=method,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": USER_AGENT,
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        try:
+            with opener.open(request, timeout=API_TIMEOUT_S) as response:
+                body: bytes = response.read()
+        except urllib.error.HTTPError as error:
+            raise ApiError(error.code, error.read().decode(errors="replace")) from error
+        return json.loads(body) if body else None
+
+    return call
+
+
+def write_plan(path: Path, report: Report) -> None:
+    changes = [{**asdict(change), "pinned": str(change.pinned)} for change in report.changes]
+    path.write_text(json.dumps({"changes": changes, "errors": report.errors}), encoding="utf-8")
+
+
+def read_plan(path: Path) -> list[Change]:
+    document = json.loads(path.read_text(encoding="utf-8"))
+    return [
+        Change(change["name"], Path(change["pinned"]), change["permalink"])
+        for change in document["changes"]
+    ]
+
+
+def run_check(args: argparse.Namespace) -> None:
     contracts = parse_manifest(json.loads(args.manifest.read_text(encoding="utf-8")))
     fetch = http_fetcher(os.environ.get("GH_TOKEN") or None)
     report = check(contracts, args.root, fetch, head_resolver(fetch), args.today)
+    write_plan(args.plan, report)
     if args.github_output is not None:
+        changed = "true" if report.changes else "false"
         with args.github_output.open("a", encoding="utf-8") as handle:
-            handle.write(outputs(report))
+            handle.write(f"changed={changed}\nerrors={len(report.errors)}\n")
     if args.summary is not None:
         with args.summary.open("a", encoding="utf-8") as handle:
             handle.write(summary(report, len(contracts)))
@@ -428,6 +593,60 @@ def main(argv: Sequence[str] | None = None) -> None:
             "failed": len(report.errors),
         },
     )
+
+
+def run_publish(args: argparse.Namespace) -> None:
+    token = os.environ.get("GH_TOKEN")
+    if not token:
+        raise SystemExit("publish needs GH_TOKEN")
+    number = publish(
+        read_plan(args.plan),
+        args.root,
+        github_api(token),
+        repository=args.repository,
+        branch=args.branch,
+        base=args.base,
+        parent=args.parent,
+        pr=args.pr,
+        title_prefix=args.title_prefix,
+        reviewers=tuple(name for name in args.reviewers.split(",") if name.strip()),
+    )
+    logger.info("Published vendor contracts", extra={"pull_request": number})
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0] if __doc__ else None)
+    commands = parser.add_subparsers(dest="command", required=True)
+    check_parser = commands.add_parser("check", help="Re-cut every contract and write a plan")
+    check_parser.add_argument("--manifest", required=True, type=Path, help="The manifest as JSON")
+    check_parser.add_argument("--plan", required=True, type=Path, help="Where to write the plan")
+    check_parser.add_argument("--today", default=datetime.now(UTC).date().isoformat())
+    check_parser.add_argument("--github-output", type=Path, help="Append step outputs here")
+    check_parser.add_argument("--summary", type=Path, help="Append a Markdown summary here")
+    publish_parser = commands.add_parser("publish", help="Commit the plan's files to the PR")
+    publish_parser.add_argument("--plan", required=True, type=Path)
+    publish_parser.add_argument("--repository", required=True, help="owner/repo")
+    publish_parser.add_argument("--branch", required=True, help="The pull request branch")
+    publish_parser.add_argument("--base", required=True, help="The pull request's base branch")
+    publish_parser.add_argument("--parent", required=True, help="The commit that was checked out")
+    publish_parser.add_argument("--pr", type=int, help="The open pull request, if any")
+    publish_parser.add_argument("--title-prefix", required=True)
+    publish_parser.add_argument("--reviewers", default="", help="Comma-separated logins")
+    for sub in (check_parser, publish_parser):
+        sub.add_argument("--root", default=Path(), type=Path, help="The caller's checkout")
+    return parser.parse_args(argv)
+
+
+COMMANDS: Mapping[str, Callable[[argparse.Namespace], None]] = {
+    "check": run_check,
+    "publish": run_publish,
+}
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    logging.basicConfig(level=logging.INFO)
+    args = parse_args(argv)
+    COMMANDS[args.command](args)
 
 
 if __name__ == "__main__":

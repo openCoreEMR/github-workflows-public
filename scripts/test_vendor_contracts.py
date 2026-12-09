@@ -6,10 +6,12 @@ jq, as the workflow does.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import tempfile
 import unittest
+import urllib.request
 from pathlib import Path
 
 import vendor_contracts as vc
@@ -292,20 +294,176 @@ class HeadResolverTest(unittest.TestCase):
             heads("example-vendor/openapi")
 
 
-class OutputsTest(unittest.TestCase):
-    def test_lists_changed_paths_for_the_pull_request(self) -> None:
-        report = vc.Report(
-            changes=[vc.Change("cut", Path("pinned/cut.json"), "https://github.com/a/b/blob/c/d")],
-            errors=[("gone", "404")],
-        )
-        text = vc.outputs(report)
-        self.assertIn("changed=true", text)
-        self.assertIn("errors=1", text)
-        self.assertIn(f"paths<<{vc.OUTPUT_DELIMITER}\npinned/cut.json\n{vc.OUTPUT_DELIMITER}", text)
-        self.assertIn("- `cut`: `pinned/cut.json` from https://github.com/a/b/blob/c/d", text)
+class FindingsTest(unittest.TestCase):
+    """Each case is a defect a review found in the first version."""
 
-    def test_nothing_changed(self) -> None:
-        self.assertIn("changed=false", vc.outputs(vc.Report()))
+    def setUp(self) -> None:
+        self.scratch = tempfile.TemporaryDirectory()
+        self.root = Path(self.scratch.name)
+
+    def tearDown(self) -> None:
+        self.scratch.cleanup()
+
+    def test_a_redirect_off_https_is_refused(self) -> None:
+        handler = vc._HttpsOnlyRedirects()
+        request = urllib.request.Request("https://x.example/spec.json")
+        with self.assertRaises(vc.FetchError):
+            handler.redirect_request(request, None, 302, "Found", {}, "http://x.example/spec.json")
+
+    def test_a_symlinked_pin_is_refused(self) -> None:
+        (self.root / "data").mkdir()
+        (self.root / "data/contract.json").write_bytes(b"old")
+        (self.root / "alias.json").symlink_to("data/contract.json")
+        contracts = manifest(
+            {"name": "alias", "pinned": "alias.json", "source": {"url": "https://x.example/a"}}
+        )
+        upstream = FakeUpstream({"https://x.example/a": b"new"})
+        report = vc.check(contracts, self.root, upstream.fetch, upstream.heads, "x")
+        self.assertEqual([name for name, _ in report.errors], ["alias"])
+        self.assertEqual((self.root / "data/contract.json").read_bytes(), b"old")
+
+    def test_a_filter_with_no_output_fails_only_its_own_contract(self) -> None:
+        (self.root / "empty.jq").write_text("empty", encoding="utf-8")
+        (self.root / "empty.json").write_text('{"a": 1}', encoding="utf-8")
+        contracts = manifest(
+            {
+                "name": "empty",
+                "pinned": "empty.json",
+                "source": {"url": "https://x.example/spec"},
+                "extract": "empty.jq",
+            },
+            {"name": "copy", "pinned": "copy.wsdl", "source": {"url": "https://x.example/w"}},
+        )
+        upstream = FakeUpstream({"https://x.example/spec": b"{}", "https://x.example/w": b"<w/>"})
+        report = vc.check(contracts, self.root, upstream.fetch, upstream.heads, "x")
+        self.assertEqual([name for name, _ in report.errors], ["empty"])
+        self.assertEqual([change.name for change in report.changes], ["copy"])
+
+    def test_a_github_path_is_url_encoded(self) -> None:
+        spec = vc.SourceSpec(github="example-vendor/openapi", path="specs/Claims API#v2.json")
+        source = vc.resolve(spec, lambda repo: NEW_SHA)
+        self.assertTrue(source.url.endswith("/specs/Claims%20API%23v2.json"))
+        self.assertTrue(source.permalink.endswith("/specs/Claims%20API%23v2.json"))
+
+    def test_true_and_one_are_different_contracts(self) -> None:
+        contract = manifest(
+            {
+                "name": "cut",
+                "pinned": "c.json",
+                "source": {"url": "https://x.example/a"},
+                "extract": "c.jq",
+            }
+        )[0]
+        self.assertTrue(vc.has_changed(contract, b'{"enum": [true]}', b'{"enum": [1]}'))
+        self.assertFalse(
+            vc.has_changed(contract, b'{"a": 1, "b": 2, "fetched": "x"}', b'{"b":2,"a":1}')
+        )
+
+    def test_an_input_named_like_another_inputs_source_is_refused(self) -> None:
+        url = {"url": "https://x.example/a"}
+        with self.assertRaises(vc.ManifestError):
+            manifest(
+                {
+                    "name": "clash",
+                    "pinned": "c.json",
+                    "source": url,
+                    "extract": "c.jq",
+                    "inputs": {"core": url, "coreSource": url},
+                }
+            )
+
+
+class FakeApi:
+    """Records each call and answers like the GitHub API."""
+
+    def __init__(self, branch_exists: bool = False) -> None:
+        self.calls: list[tuple[str, str, object]] = []
+        self.branch_exists = branch_exists
+
+    def __call__(self, method: str, path: str, payload: object) -> object:
+        self.calls.append((method, path, payload))
+        if method == "GET" and "/git/refs/heads/" in path:
+            if self.branch_exists:
+                return {"object": {"sha": OLD_SHA}}
+            raise vc.ApiError(404, "Not Found")
+        if method == "GET" and "/git/commits/" in path:
+            return {"tree": {"sha": "tree-of-parent"}}
+        if method == "POST" and path.endswith("/pulls"):
+            return {"number": 7}
+        return {"sha": f"sha-{len(self.calls)}"}
+
+    def paths(self, method: str) -> list[str]:
+        return [path for verb, path, _ in self.calls if verb == method]
+
+    def payload(self, method: str, suffix: str) -> object:
+        return next(
+            body for verb, path, body in self.calls if verb == method and path.endswith(suffix)
+        )
+
+
+class PublishTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.scratch = tempfile.TemporaryDirectory()
+        self.root = Path(self.scratch.name)
+        (self.root / "pinned").mkdir()
+        (self.root / "pinned/cut.json").write_bytes(b'{"a": 1}')
+        self.changes = [vc.Change("cut", Path("pinned/cut.json"), "https://x.example/a")]
+
+    def tearDown(self) -> None:
+        self.scratch.cleanup()
+
+    def run_publish(self, api: FakeApi, pr: int | None, reviewers: tuple[str, ...] = ()) -> int:
+        return vc.publish(
+            self.changes,
+            self.root,
+            api,
+            repository="o/r",
+            branch="vendor-contracts/upstream",
+            base="main",
+            parent=OLD_SHA,
+            pr=pr,
+            title_prefix="chore(vendor-contracts)",
+            reviewers=reviewers,
+        )
+
+    def test_an_open_pull_request_gets_a_commit_on_top_of_its_branch(self) -> None:
+        api = FakeApi(branch_exists=True)
+        self.assertEqual(self.run_publish(api, pr=12), 12)
+        commit = api.payload("POST", "/git/commits")
+        self.assertEqual(commit["parents"], [OLD_SHA])  # type: ignore[index]
+        tree = api.payload("POST", "/git/trees")
+        self.assertEqual(tree["base_tree"], "tree-of-parent")  # type: ignore[index]
+        # Only a fast-forward: a push since the checkout makes the API refuse it.
+        ref = api.payload("PATCH", "/git/refs/heads/vendor-contracts/upstream")
+        self.assertEqual(ref["force"], False)  # type: ignore[index]
+        self.assertEqual(api.paths("POST")[-1], "/repos/o/r/issues/12/comments")
+        self.assertNotIn("/repos/o/r/pulls", api.paths("POST"))
+
+    def test_a_first_change_creates_the_branch_and_the_pull_request(self) -> None:
+        api = FakeApi(branch_exists=False)
+        self.assertEqual(self.run_publish(api, pr=None, reviewers=("someone",)), 7)
+        self.assertIn("/repos/o/r/git/refs", api.paths("POST"))
+        pull = api.payload("POST", "/pulls")
+        self.assertEqual(pull["base"], "main")  # type: ignore[index]
+        self.assertIn("pinned/cut.json", pull["body"])  # type: ignore[index]
+        self.assertEqual(api.paths("POST")[-1], "/repos/o/r/pulls/7/requested_reviewers")
+
+    def test_a_branch_left_by_a_closed_pull_request_is_reset(self) -> None:
+        api = FakeApi(branch_exists=True)
+        self.run_publish(api, pr=None)
+        ref = api.payload("PATCH", "/git/refs/heads/vendor-contracts/upstream")
+        self.assertEqual(ref["force"], True)  # type: ignore[index]
+
+    def test_the_blob_carries_the_rewritten_file(self) -> None:
+        api = FakeApi()
+        self.run_publish(api, pr=None)
+        blob = api.payload("POST", "/git/blobs")
+        self.assertEqual(base64.b64decode(blob["content"]), b'{"a": 1}')  # type: ignore[index]
+
+    def test_the_plan_round_trips(self) -> None:
+        plan = self.root / "plan.json"
+        vc.write_plan(plan, vc.Report(changes=list(self.changes), errors=[("gone", "404")]))
+        self.assertEqual(vc.read_plan(plan), self.changes)
 
 
 if __name__ == "__main__":

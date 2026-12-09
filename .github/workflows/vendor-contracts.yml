@@ -21,8 +21,9 @@
 #         contents: read
 #         id-token: write
 #
-# The pull request is opened with an oce-ci-bot token from octo-sts, because
-# a pull request opened with GITHUB_TOKEN starts none of the caller's checks.
+# Later runs add commits on top of the open pull request, so fixes pushed to
+# it stay. The pull request is opened with an oce-ci-bot token from octo-sts,
+# because one opened with GITHUB_TOKEN starts none of the caller's checks.
 # The caller needs oce-ci-bot installed and a trust policy at
 # .github/chainguard/vendor-contracts.sts.yaml that admits only its own
 # calling workflow on main. This workflow is public, so any repository can
@@ -79,10 +80,33 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      BRANCH: vendor-contracts/upstream
     steps:
+    # Every run needs it to look up the open pull request, so mint it first.
+    - name: Mint a write token
+      id: token
+      uses: octo-sts/action@v1.1.1
+      with:
+        scope: ${{ github.repository }}
+        identity: ${{ inputs.octo-sts-identity }}
+        domain: octo-sts-227113956955.us-central1.run.app
+
+    - name: Find the open pull request
+      id: pr
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+      run: |
+        number=$(gh pr list --repo "$REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
+        printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+
+    # With an open pull request, check its branch: the comparison then starts
+    # from what the pull request already proposes, and commits pushed to it stay.
     - name: Check out the caller
       uses: actions/checkout@v7
       with:
+        ref: ${{ steps.pr.outputs.number != '' && env.BRANCH || github.event.repository.default_branch }}
         persist-credentials: false
 
     # job.workflow_sha is the commit the caller pinned, so the script always
@@ -107,37 +131,35 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        python3 .vendor-contracts-src/scripts/vendor_contracts.py \
+        python3 .vendor-contracts-src/scripts/vendor_contracts.py check \
           --manifest "${RUNNER_TEMP}/vendor-contracts.json" \
+          --plan "${RUNNER_TEMP}/vendor-contracts-plan.json" \
           --github-output "$GITHUB_OUTPUT" \
           --summary "$GITHUB_STEP_SUMMARY"
 
-    - name: Mint a write token
-      id: token
+    # The commit goes through the API, so GitHub signs it, and its parent is
+    # the commit checked out above: a push since then fails this step.
+    - name: Commit to the pull request
       if: steps.check.outputs.changed == 'true'
-      uses: octo-sts/action@v1.1.1
-      with:
-        scope: ${{ github.repository }}
-        identity: ${{ inputs.octo-sts-identity }}
-        domain: octo-sts-227113956955.us-central1.run.app
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        BASE: ${{ github.event.repository.default_branch }}
+        PR: ${{ steps.pr.outputs.number }}
+        TITLE_PREFIX: ${{ inputs.title-prefix }}
+        REVIEWERS: ${{ inputs.reviewers }}
+      run: |
+        set -- --plan "${RUNNER_TEMP}/vendor-contracts-plan.json" \
+          --repository "$REPOSITORY" --branch "$BRANCH" --base "$BASE" \
+          --parent "$(git rev-parse HEAD)" \
+          --title-prefix "$TITLE_PREFIX" --reviewers "$REVIEWERS"
+        if [ -n "$PR" ]; then
+          set -- "$@" --pr "$PR"
+        fi
+        python3 .vendor-contracts-src/scripts/vendor_contracts.py publish "$@"
 
-    # A later change updates the open pull request in place.
-    - name: Open or update the pull request
-      if: steps.check.outputs.changed == 'true'
-      uses: peter-evans/create-pull-request@v8
-      with:
-        token: ${{ steps.token.outputs.token }}
-        branch: vendor-contracts/upstream
-        delete-branch: true
-        sign-commits: true
-        add-paths: ${{ steps.check.outputs.paths }}
-        commit-message: '${{ inputs.title-prefix }}: re-cut ${{ steps.check.outputs.names }} from upstream'
-        title: '${{ inputs.title-prefix }}: re-cut ${{ steps.check.outputs.names }} from upstream'
-        body: ${{ steps.check.outputs.body }}
-        reviewers: ${{ inputs.reviewers }}
-
-    # Fail after the pull request, so one unreachable source does not hold
-    # back the contracts that were read.
+    # Fail after the commit, so one unreachable source does not hold back
+    # the contracts that were read.
     - name: Fail on contracts that could not be read
       if: steps.check.outputs.errors != '0'
       env:

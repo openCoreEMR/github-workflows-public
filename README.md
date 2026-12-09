@@ -107,7 +107,7 @@ The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hard
 
 ### `vendor-contracts.yml`
 
-Tells a repository when a vendor changes an API it calls directly. The repository pins what it depends on: a copy of the vendor's spec, a jq extract of one, or the SHA-256 of a script the vendor serves at run time. On a schedule, the workflow cuts each one again from upstream. When any differ, it opens or updates one pull request, `vendor-contracts/upstream`, and the repository's own tests decide whether the change breaks anything.
+Tells a repository when a vendor changes an API it calls directly. The repository pins what it depends on: a copy of the vendor's spec, a jq extract of one, or the SHA-256 of a script the vendor serves at run time. On a schedule, the workflow cuts each one again from upstream. When any differ, it opens one pull request, `vendor-contracts/upstream`, and the repository's own tests decide whether the change breaks anything. While that pull request is open, later runs compare against its branch and add their commits on top, so a fix someone pushed there, and a contract that failed to download this time, both stay. The commits go through the GitHub API, which signs them, and a push to the branch during a run fails the run rather than being overwritten.
 
 Only what the repository uses counts. A jq extract changes only when its output changes, so a vendor that publishes a new product in the same spec file opens nothing. The `$source` and `$fetched` values the workflow hands each filter are ignored when comparing, so an unchanged contract keeps the commit it was last reviewed at. A source that can't be read fails the run after the pull request is opened, and the job summary names it.
 
