@@ -97,9 +97,15 @@ jobs:
       env:
         GH_TOKEN: ${{ steps.token.outputs.token }}
         REPOSITORY: ${{ github.repository }}
+      # A fork's pull request can use the same branch name; only ours counts.
+      # The branch head goes to publish, which resets the branch only if it
+      # has not moved since.
       run: |
-        number=$(gh pr list --repo "$REPOSITORY" --head "$BRANCH" --state open --json number --jq '.[0].number // ""')
-        printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+        number=$(gh pr list --repo "$REPOSITORY" --head "$BRANCH" --state open \
+          --json number,isCrossRepository \
+          --jq '[.[] | select(.isCrossRepository | not)][0].number // ""')
+        head=$(gh api "repos/${REPOSITORY}/git/ref/heads/${BRANCH}" --jq .object.sha 2>/dev/null || true)
+        printf 'number=%s\nbranch-head=%s\n' "$number" "$head" >> "$GITHUB_OUTPUT"
 
     # With an open pull request, check its branch: the comparison then starts
     # from what the pull request already proposes, and commits pushed to it stay.
@@ -146,6 +152,7 @@ jobs:
         REPOSITORY: ${{ github.repository }}
         BASE: ${{ github.event.repository.default_branch }}
         PR: ${{ steps.pr.outputs.number }}
+        BRANCH_HEAD: ${{ steps.pr.outputs.branch-head }}
         TITLE_PREFIX: ${{ inputs.title-prefix }}
         REVIEWERS: ${{ inputs.reviewers }}
       run: |
@@ -155,6 +162,9 @@ jobs:
           --title-prefix "$TITLE_PREFIX" --reviewers "$REVIEWERS"
         if [ -n "$PR" ]; then
           set -- "$@" --pr "$PR"
+        fi
+        if [ -n "$BRANCH_HEAD" ]; then
+          set -- "$@" --branch-head "$BRANCH_HEAD"
         fi
         python3 .vendor-contracts-src/scripts/vendor_contracts.py publish "$@"
 

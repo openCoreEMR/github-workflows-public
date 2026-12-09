@@ -142,7 +142,7 @@ contracts:
     extract: sha256
 ```
 
-A jq filter receives `$source` (a permalink to the commit it read) and `$fetched` (the UTC date). Record them in the output so the pinned file says where it came from.
+A jq filter prints one JSON object. It receives `$source` (a permalink to the commit it read) and `$fetched` (the UTC date); record them as top-level keys so the pinned file says where it came from. Those keys are the only ones a change ignores.
 
 #### Inputs
 

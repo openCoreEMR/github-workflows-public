@@ -339,6 +339,21 @@ class FindingsTest(unittest.TestCase):
         self.assertEqual([name for name, _ in report.errors], ["empty"])
         self.assertEqual([change.name for change in report.changes], ["copy"])
 
+    def test_a_filter_must_print_an_object(self) -> None:
+        (self.root / "list.jq").write_text("[{source: $source, op: .op}]", encoding="utf-8")
+        contracts = manifest(
+            {
+                "name": "list",
+                "pinned": "list.json",
+                "source": {"url": "https://x.example/spec"},
+                "extract": "list.jq",
+            }
+        )
+        upstream = FakeUpstream({"https://x.example/spec": b'{"op": "a"}'})
+        report = vc.check(contracts, self.root, upstream.fetch, upstream.heads, "x")
+        self.assertIn("must print a JSON object", report.errors[0][1])
+        self.assertFalse((self.root / "list.json").exists())
+
     def test_a_github_path_is_url_encoded(self) -> None:
         spec = vc.SourceSpec(github="example-vendor/openapi", path="specs/Claims API#v2.json")
         source = vc.resolve(spec, lambda repo: NEW_SHA)
@@ -376,15 +391,19 @@ class FindingsTest(unittest.TestCase):
 class FakeApi:
     """Records each call and answers like the GitHub API."""
 
-    def __init__(self, branch_exists: bool = False) -> None:
+    def __init__(self, branch_exists: bool = False, head: str = OLD_SHA, open_prs: int = 0) -> None:
         self.calls: list[tuple[str, str, object]] = []
         self.branch_exists = branch_exists
+        self.head = head
+        self.open_prs = open_prs
 
     def __call__(self, method: str, path: str, payload: object) -> object:
         self.calls.append((method, path, payload))
+        if method == "GET" and "/pulls?" in path:
+            return [{"number": n} for n in range(self.open_prs)]
         if method == "GET" and "/git/refs/heads/" in path:
             if self.branch_exists:
-                return {"object": {"sha": OLD_SHA}}
+                return {"object": {"sha": self.head}}
             raise vc.ApiError(404, "Not Found")
         if method == "GET" and "/git/commits/" in path:
             return {"tree": {"sha": "tree-of-parent"}}
@@ -412,7 +431,13 @@ class PublishTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.scratch.cleanup()
 
-    def run_publish(self, api: FakeApi, pr: int | None, reviewers: tuple[str, ...] = ()) -> int:
+    def run_publish(
+        self,
+        api: FakeApi,
+        pr: int | None,
+        reviewers: tuple[str, ...] = (),
+        branch_head: str | None = None,
+    ) -> int:
         return vc.publish(
             self.changes,
             self.root,
@@ -424,6 +449,7 @@ class PublishTest(unittest.TestCase):
             pr=pr,
             title_prefix="chore(vendor-contracts)",
             reviewers=reviewers,
+            branch_head=branch_head,
         )
 
     def test_an_open_pull_request_gets_a_commit_on_top_of_its_branch(self) -> None:
@@ -450,9 +476,28 @@ class PublishTest(unittest.TestCase):
 
     def test_a_branch_left_by_a_closed_pull_request_is_reset(self) -> None:
         api = FakeApi(branch_exists=True)
-        self.run_publish(api, pr=None)
+        self.run_publish(api, pr=None, branch_head=OLD_SHA)
         ref = api.payload("PATCH", "/git/refs/heads/vendor-contracts/upstream")
         self.assertEqual(ref["force"], True)  # type: ignore[index]
+
+    def test_a_push_during_the_run_stops_the_reset(self) -> None:
+        api = FakeApi(branch_exists=True, head=NEW_SHA)
+        with self.assertRaises(vc.PublishError):
+            self.run_publish(api, pr=None, branch_head=OLD_SHA)
+        self.assertEqual(api.paths("PATCH"), [])
+
+    def test_a_branch_that_appeared_during_the_run_is_not_reset(self) -> None:
+        api = FakeApi(branch_exists=True)
+        with self.assertRaises(vc.PublishError):
+            self.run_publish(api, pr=None, branch_head=None)
+        self.assertEqual(api.paths("PATCH"), [])
+
+    def test_a_pull_request_reopened_during_the_run_stops_the_reset(self) -> None:
+        api = FakeApi(branch_exists=True, open_prs=1)
+        with self.assertRaises(vc.PublishError):
+            self.run_publish(api, pr=None, branch_head=OLD_SHA)
+        self.assertEqual(api.paths("PATCH"), [])
+        self.assertNotIn("/repos/o/r/pulls", api.paths("POST"))
 
     def test_the_blob_carries_the_rewritten_file(self) -> None:
         api = FakeApi()

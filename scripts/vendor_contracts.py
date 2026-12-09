@@ -10,12 +10,13 @@ names a pinned file, the upstream source it was cut from, and how to cut it:
     sha256        The pinned file holds the source's SHA-256, for sources
                   nobody can pin a copy of (a script loaded at run time).
 
-A jq filter gets `$source` (a permalink to what it read) and `$fetched` (the
-UTC date), and for each extra input `<key>` a `--slurpfile <key>` and
-`$<key>Source`. Those values change on every run, so they never count as a
-change: a contract changes only when the rest of its output does. A contract
-that did not change keeps its file untouched, so its recorded commit stays
-the one the repository last reviewed.
+A jq filter prints one JSON object. It gets `$source` (a permalink to what it
+read) and `$fetched` (the UTC date), and for each extra input `<key>` a
+`--slurpfile <key>` and `$<key>Source`. Those values change on every run, so
+as top-level keys of the object they never count as a change: a contract
+changes only when the rest of its output does. A contract that did not change
+keeps its file untouched, so its recorded commit stays the one the repository
+last reviewed.
 
 `check` rewrites the changed files and writes a plan. `publish` commits them
 through the GitHub API to one pull request branch: on top of the open pull
@@ -75,6 +76,10 @@ class FetchError(RuntimeError):
 
 class ExtractError(ValueError):
     """A jq filter did not produce exactly one JSON document."""
+
+
+class PublishError(RuntimeError):
+    """The pull request branch changed during the run, so publishing would overwrite it."""
 
 
 class ApiError(RuntimeError):
@@ -290,9 +295,12 @@ def recut(
             inputs.append((key, input_file, input_source))
         output = run_jq(root / contract.extract, source_file, source, inputs, today)
     try:
-        json.loads(output)
+        document = json.loads(output)
     except json.JSONDecodeError as error:
         raise ExtractError(f"{contract.extract} must print one JSON document: {error}") from error
+    # Provenance is ignored only as top-level keys, so anything else would change every run.
+    if not isinstance(document, dict):
+        raise ExtractError(f"{contract.extract} must print a JSON object")
     return output, source
 
 
@@ -433,16 +441,29 @@ def title(prefix: str, changes: Sequence[Change]) -> str:
     return f"{prefix}: re-cut {', '.join(change.name for change in changes)} from upstream"
 
 
-def _move_branch(api: Api, repository: str, branch: str, sha: str) -> None:
-    """Point a branch with no open pull request at a fresh commit, creating it if missing."""
+def _move_branch(
+    api: Api, repository: str, branch: str, sha: str, expected_head: str | None
+) -> None:
+    """Point a branch with no open pull request at a fresh commit, creating it if missing.
+
+    `expected_head` is the branch head the run saw before downloading, or None when
+    the branch did not exist. A pull request opened, or a push made, since then
+    refuses the reset rather than discarding that work.
+    """
+    owner = repository.split("/")[0]
+    head = urllib.parse.quote(f"{owner}:{branch}", safe="")
+    if api("GET", f"/repos/{repository}/pulls?state=open&head={head}", None):
+        raise PublishError(f"a pull request from {branch} opened during the run")
     ref = f"/repos/{repository}/git/refs/heads/{branch}"
     try:
-        api("GET", ref, None)
+        current = api("GET", ref, None)
     except ApiError as error:
-        if error.status != 404:
+        if error.status != 404 or expected_head is not None:
             raise
         api("POST", f"/repos/{repository}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
         return
+    if _sha(_field(current, "object")) != expected_head:
+        raise PublishError(f"{branch} moved during the run")
     api("PATCH", ref, {"sha": sha, "force": True})
 
 
@@ -458,6 +479,7 @@ def publish(
     pr: int | None,
     title_prefix: str,
     reviewers: Sequence[str] = (),
+    branch_head: str | None = None,
 ) -> int:
     """Commit the changed files onto `parent` and point the pull request at it.
 
@@ -498,7 +520,7 @@ def publish(
         comment = f"A later run re-cut more contracts:\n\n{change_list(changes)}"
         api("POST", f"/repos/{repository}/issues/{pr}/comments", {"body": comment})
         return pr
-    _move_branch(api, repository, branch, _sha(commit))
+    _move_branch(api, repository, branch, _sha(commit), branch_head)
     created = api(
         "POST",
         f"/repos/{repository}/pulls",
@@ -610,6 +632,7 @@ def run_publish(args: argparse.Namespace) -> None:
         pr=args.pr,
         title_prefix=args.title_prefix,
         reviewers=tuple(name for name in args.reviewers.split(",") if name.strip()),
+        branch_head=args.branch_head or None,
     )
     logger.info("Published vendor contracts", extra={"pull_request": number})
 
@@ -630,6 +653,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     publish_parser.add_argument("--base", required=True, help="The pull request's base branch")
     publish_parser.add_argument("--parent", required=True, help="The commit that was checked out")
     publish_parser.add_argument("--pr", type=int, help="The open pull request, if any")
+    publish_parser.add_argument(
+        "--branch-head", default="", help="The branch head seen before downloading, if any"
+    )
     publish_parser.add_argument("--title-prefix", required=True)
     publish_parser.add_argument("--reviewers", default="", help="Comma-separated logins")
     for sub in (check_parser, publish_parser):
