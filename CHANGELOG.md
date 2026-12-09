@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.6.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.5.0...1.6.0) (2026-12-09)
+
+
+### Features
+
+* **vendor-contracts:** add workflow to track vendor API changes ([322c763](https://github.com/openCoreEMR/github-workflows-public/commit/322c763fada3bcc48c6dcabae5d3d96fac0b987b))
+
+
+### Bug Fixes
+
+* **vendor-contracts:** address CodeRabbit CLI review findings ([41090fe](https://github.com/openCoreEMR/github-workflows-public/commit/41090fef4519fb527e8fcbe3dd35369a9966c3fc))
+* **vendor-contracts:** address CodeRabbit in-PR review comments ([2b36361](https://github.com/openCoreEMR/github-workflows-public/commit/2b363618898483839f7f8865288a020588f3a8d1))
+* **vendor-contracts:** answer round-5 review on workflow ([994b2ff](https://github.com/openCoreEMR/github-workflows-public/commit/994b2fff184f85021a91b0b4fef6bce9f09b9575))
+* **vendor-contracts:** cut PR-branch reuse and fix review findings ([736c787](https://github.com/openCoreEMR/github-workflows-public/commit/736c7877674eac921f4b2fe8af081e94148848ea))
+* **vendor-contracts:** error on broken or truncated downloads ([bddee0e](https://github.com/openCoreEMR/github-workflows-public/commit/bddee0e7111eee6d0a584f3176d44a63264973b5))
+* **vendor-contracts:** keep pull request titles under 256 characters ([b1a54f9](https://github.com/openCoreEMR/github-workflows-public/commit/b1a54f9e0b3cd7581227fca1ea17e35539850784))
+* **vendor-contracts:** log failure details and run all tests directly ([79ac18e](https://github.com/openCoreEMR/github-workflows-public/commit/79ac18e22722953ebfe0612f26dfe7afa408dfd2))
+
 ## [1.5.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.4.1...1.5.0) (2026-12-04)
 
 
