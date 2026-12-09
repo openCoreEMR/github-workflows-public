@@ -22,6 +22,7 @@ When invoking these reusable workflows, the **caller** must declare the permissi
 | `php-composer-script.yml` | `contents: read` |
 | `php-tests.yml` | `contents: read` |
 | `release-please-reusable.yml` | `contents: write`, `pull-requests: write` |
+| `vendor-contracts.yml` | `contents: read`, `id-token: write` |
 
 Example:
 
@@ -103,6 +104,58 @@ Secrets:
 Callers in the `openCoreEMR` org should use `secrets: inherit`. The reusable workflow reads the org variable `RELEASE_PLEASE_CLIENT_ID` (auto-inherited) and the org secret `RELEASE_PLEASE_PRIVATE_KEY` (forwarded by `inherit`), mints a short-lived App installation token, and uses it for checkout and release-please. PRs opened by the App identity trigger downstream `pull_request` workflows; PRs opened by the default `GITHUB_TOKEN` do not (GitHub anti-recursion).
 
 The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
+
+### `vendor-contracts.yml`
+
+Tells a repository when a vendor changes an API it calls directly. The repository pins what it depends on: a copy of the vendor's spec, a jq extract of one, or the SHA-256 of a script the vendor serves at run time. On a schedule, the workflow cuts each one again from upstream. When any differ, it opens a pull request from a new branch, `vendor-contracts/upstream-<run id>-<attempt>`, and the repository's own tests decide whether the change breaks anything. No run moves an existing branch. While a vendor-contracts pull request is open, later runs open no other and list what they found in the job summary; the next run after it merges or closes picks those changes up. The commit goes through the GitHub API, which signs it.
+
+Only what the repository uses counts. A jq extract changes only when its output changes, so a vendor that publishes a new product in the same spec file opens nothing. The `$source`, `$fetched` and `$<input>Source` values the workflow hands each filter are ignored when comparing, as top-level keys of the filter's object, so an unchanged contract keeps the commit it was last reviewed at. A source that can't be read fails the run after the pull request is opened, and the job summary names it.
+
+Vendor SDKs installed from a lockfile don't belong here: Dependabot already tracks them.
+
+#### Manifest
+
+`.github/vendor-contracts.yaml` in the caller (the `manifest` input changes the path):
+
+```yaml
+contracts:
+  # A jq extract of one file in a GitHub repository, cut at its default branch's head.
+  - name: payments-list-claims
+    pinned: tests/fixtures/payments/list-claims.json
+    source: {github: example-vendor/openapi, path: claims.json}
+    extract: tests/fixtures/payments/list-claims.jq
+  # A filter that reads a second file gets it as `--slurpfile core` and `$coreSource`.
+  - name: payments-reports
+    pinned: tests/fixtures/payments/reports.json
+    source: {github: example-vendor/openapi, path: reports.json}
+    extract: tests/fixtures/payments/reports.jq
+    inputs:
+      core: {github: example-vendor/openapi, path: core.json}
+  # A byte-for-byte copy.
+  - name: soap-service-wsdl
+    pinned: src/vendored/Service.wsdl
+    source: {url: 'https://api.example.com/Service.asmx?WSDL'}
+  # The digest of a script nobody can pin.
+  - name: checkout-js
+    pinned: vendor-contracts/checkout.js.sha256
+    source: {url: 'https://static.example.com/checkout.js'}
+    extract: sha256
+```
+
+A jq filter prints one JSON object. It receives `$source` (a permalink to the commit it read), `$fetched` (the UTC date) and, for each extra input, `$<input>Source`; record them as top-level keys so the pinned file says where it came from. Those top-level keys are the only ones a change ignores. Filters run with only `PATH` in their environment, and pins may not sit under `.git/` or `.vendor-contracts-src/`.
+
+#### Inputs
+
+| Name                | Type   | Default                        | Description |
+|---------------------|--------|--------------------------------|-------------|
+| `manifest`          | string | `.github/vendor-contracts.yaml` | The caller's manifest |
+| `title-prefix`      | string | `chore(vendor-contracts)`      | Conventional Commits type and scope for the pull request title and commit |
+| `octo-sts-identity` | string | `vendor-contracts`             | The caller's trust policy under `.github/chainguard/` |
+
+#### What the caller needs
+
+- `oce-ci-bot` installed on the repository, and a trust policy at `.github/chainguard/vendor-contracts.sts.yaml`. The workflow's header shows one. The pull request comes from that app's token because a pull request opened with `GITHUB_TOKEN` starts none of the repository's checks. This workflow is public, so the policy's `workflow_ref` pin to the caller's own workflow on `main` is what keeps other repositories from using it.
+- A test that reads each pinned file, so a change upstream turns the pull request red when it matters.
 
 ### `opentofu.yml`
 
