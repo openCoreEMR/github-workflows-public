@@ -320,14 +320,31 @@ def recut(
 
 def _parse_exact(raw: bytes) -> object:
     """Parse with decimals kept as written, so 1.00000000000000001 and ...02 differ."""
-    return json.loads(raw, parse_float=lambda text: {"$decimal": str(decimal.Decimal(text))})
+    return json.loads(raw, parse_float=decimal.Decimal)
 
 
-def _canonical(document: object, keys: frozenset[str]) -> str:
-    """Serialize without the injected keys, so true and 1 differ but key order does not."""
+def _tagged(value: object) -> object:
+    """Tag every value with its JSON type, so true, 1, 1.0 and a look-alike object all differ."""
+    match value:
+        case dict():
+            return ("object", tuple(sorted((key, _tagged(item)) for key, item in value.items())))
+        case list():
+            return ("array", tuple(_tagged(item) for item in value))
+        case bool():
+            return ("boolean", value)
+        case int():
+            return ("integer", value)
+        case decimal.Decimal():
+            return ("decimal", str(value))
+        case _:
+            return (type(value).__name__, value)
+
+
+def _canonical(document: object, keys: frozenset[str]) -> object:
+    """Drop the injected top-level keys, then tag the rest; key order never matters."""
     if isinstance(document, dict):
         document = {key: value for key, value in document.items() if key not in keys}
-    return json.dumps(document, sort_keys=True, separators=(",", ":"))
+    return _tagged(document)
 
 
 def has_changed(contract: Contract, old: bytes | None, new: bytes) -> bool:

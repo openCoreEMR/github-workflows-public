@@ -538,6 +538,10 @@ class RoundThreeTest(unittest.TestCase):
             vc.has_changed(contract, b'{"n": 1.00000000000000001}', b'{"n": 1.00000000000000002}')
         )
         self.assertFalse(vc.has_changed(contract, b'{"n": 1.5}', b'{"n": 1.5}'))
+        # A number never equals an object that spells out a number.
+        self.assertTrue(vc.has_changed(contract, b'{"n": {"$decimal": "1.5"}}', b'{"n": 1.5}'))
+        self.assertTrue(vc.has_changed(contract, b'{"n": "1.5"}', b'{"n": 1.5}'))
+        self.assertTrue(vc.has_changed(contract, b'{"n": 1}', b'{"n": 1.0}'))
 
     def test_one_head_per_repository_whatever_its_case(self) -> None:
         calls: list[str] = []

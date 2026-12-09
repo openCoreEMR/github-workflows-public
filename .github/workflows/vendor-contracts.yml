@@ -21,10 +21,10 @@
 #         contents: read
 #         id-token: write
 #
-# Each pull request comes from a new branch, vendor-contracts/upstream-<run
-# id>, cut from the default branch, so no run ever moves a branch someone may
-# be using. While one is open, later runs open no other and name what they
-# found in the job summary instead.
+# Each pull request comes from a new branch,
+# vendor-contracts/upstream-<run id>-<attempt>, cut from the default branch,
+# so no run ever moves a branch someone may be using. While one is open, later
+# runs open no other and name what they found in the job summary instead.
 #
 # The pull request is opened with an oce-ci-bot token from octo-sts, because
 # one opened with GITHUB_TOKEN starts none of the caller's checks. The caller
@@ -140,10 +140,11 @@ jobs:
       env:
         GH_TOKEN: ${{ steps.token.outputs.token }}
         REPOSITORY: ${{ github.repository }}
+      # --paginate reads every open pull request, however many there are.
       run: |
-        number=$(gh pr list --repo "$REPOSITORY" --state open --limit 200 \
-          --json number,headRefName,isCrossRepository \
-          --jq '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith("vendor-contracts/")))][0].number // ""')
+        numbers=$(gh api --paginate "repos/${REPOSITORY}/pulls?state=open&per_page=100" \
+          --jq '.[] | select(.head.repo.full_name == env.REPOSITORY and (.head.ref | startswith("vendor-contracts/"))) | .number')
+        number=${numbers%%$'\n'*}
         printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
         if [ -n "$number" ]; then
           printf '\nPull request #%s is still open, so this run opened no other. It picks up the changes above once that one merges or closes.\n' "$number" >> "$GITHUB_STEP_SUMMARY"
@@ -157,7 +158,8 @@ jobs:
         GH_TOKEN: ${{ steps.token.outputs.token }}
         REPOSITORY: ${{ github.repository }}
         BASE: ${{ github.event.repository.default_branch }}
-        BRANCH: vendor-contracts/upstream-${{ github.run_id }}
+        # A re-run keeps the run id; the attempt keeps its branch new.
+        BRANCH: vendor-contracts/upstream-${{ github.run_id }}-${{ github.run_attempt }}
         TITLE_PREFIX: ${{ inputs.title-prefix }}
       run: |
         python3 "$SCRIPT" publish \
