@@ -527,7 +527,7 @@ class RoundThreeTest(unittest.TestCase):
 
     def test_an_undecodable_old_pin_is_replaced(self) -> None:
         (self.root / "cut.jq").write_text("{op: .op}")
-        (self.root / "cut.json").write_bytes(b"\xff\xfe not utf-8")
+        (self.root / "cut.json").write_bytes(b"\x80\x81 not utf-8")
         upstream = FakeUpstream({"https://x.example/spec": b'{"op": "a"}'})
         report = vc.check(self.jq_contract(), self.root, upstream.fetch, upstream.heads, "x")
         self.assertEqual((report.errors, len(report.changes)), ([], 1))
