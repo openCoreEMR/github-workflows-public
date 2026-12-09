@@ -9,10 +9,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import vendor_contracts as vc
 
@@ -159,6 +162,7 @@ class CheckTest(unittest.TestCase):
         before = self.pin_from(OLD_SHA, "2026-11-01")
         report = vc.check(self.jq_contract(), self.root, *self._fake(SPEC), "2026-12-09")
         self.assertEqual(report.changes, [])
+        self.assertEqual(report.errors, [])
         # The file keeps the commit the repository last reviewed.
         self.assertEqual((self.root / "pinned/cut.json").read_bytes(), before)
 
@@ -176,6 +180,7 @@ class CheckTest(unittest.TestCase):
         unrelated = {"info": {"version": "2"}, "paths": {**CLAIMS_PATHS, "/treasury": {}}}
         report = vc.check(self.jq_contract(), self.root, *self._fake(unrelated), "2026-12-09")
         self.assertEqual(report.changes, [])
+        self.assertEqual(report.errors, [])
 
     def test_extra_inputs_are_slurped_with_their_own_provenance(self) -> None:
         contracts = manifest(
@@ -391,20 +396,14 @@ class FindingsTest(unittest.TestCase):
 class FakeApi:
     """Records each call and answers like the GitHub API."""
 
-    def __init__(self, branch_exists: bool = False, head: str = OLD_SHA, open_prs: int = 0) -> None:
+    def __init__(self, branch_exists: bool = False) -> None:
         self.calls: list[tuple[str, str, object]] = []
         self.branch_exists = branch_exists
-        self.head = head
-        self.open_prs = open_prs
 
     def __call__(self, method: str, path: str, payload: object) -> object:
         self.calls.append((method, path, payload))
-        if method == "GET" and "/pulls?" in path:
-            return [{"number": n} for n in range(self.open_prs)]
-        if method == "GET" and "/git/refs/heads/" in path:
-            if self.branch_exists:
-                return {"object": {"sha": self.head}}
-            raise vc.ApiError(404, "Not Found")
+        if method == "POST" and path.endswith("/git/refs") and self.branch_exists:
+            raise vc.ApiError(422, "Reference already exists")
         if method == "GET" and "/git/commits/" in path:
             return {"tree": {"sha": "tree-of-parent"}}
         if method == "POST" and path.endswith("/pulls"):
@@ -414,7 +413,7 @@ class FakeApi:
     def paths(self, method: str) -> list[str]:
         return [path for verb, path, _ in self.calls if verb == method]
 
-    def payload(self, method: str, suffix: str) -> object:
+    def payload(self, method: str, suffix: str) -> Any:
         return next(
             body for verb, path, body in self.calls if verb == method and path.endswith(suffix)
         )
@@ -431,84 +430,126 @@ class PublishTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.scratch.cleanup()
 
-    def run_publish(
-        self,
-        api: FakeApi,
-        pr: int | None,
-        reviewers: tuple[str, ...] = (),
-        branch_head: str | None = None,
-    ) -> int:
+    def run_publish(self, api: FakeApi) -> int:
         return vc.publish(
             self.changes,
             self.root,
             api,
             repository="o/r",
-            branch="vendor-contracts/upstream",
+            branch="vendor-contracts/upstream-42",
             base="main",
             parent=OLD_SHA,
-            pr=pr,
             title_prefix="chore(vendor-contracts)",
-            reviewers=reviewers,
-            branch_head=branch_head,
         )
 
-    def test_an_open_pull_request_gets_a_commit_on_top_of_its_branch(self) -> None:
-        api = FakeApi(branch_exists=True)
-        self.assertEqual(self.run_publish(api, pr=12), 12)
-        commit = api.payload("POST", "/git/commits")
-        self.assertEqual(commit["parents"], [OLD_SHA])  # type: ignore[index]
-        tree = api.payload("POST", "/git/trees")
-        self.assertEqual(tree["base_tree"], "tree-of-parent")  # type: ignore[index]
-        # Only a fast-forward: a push since the checkout makes the API refuse it.
-        ref = api.payload("PATCH", "/git/refs/heads/vendor-contracts/upstream")
-        self.assertEqual(ref["force"], False)  # type: ignore[index]
-        self.assertEqual(api.paths("POST")[-1], "/repos/o/r/issues/12/comments")
-        self.assertNotIn("/repos/o/r/pulls", api.paths("POST"))
-
-    def test_a_first_change_creates_the_branch_and_the_pull_request(self) -> None:
-        api = FakeApi(branch_exists=False)
-        self.assertEqual(self.run_publish(api, pr=None, reviewers=("someone",)), 7)
-        self.assertIn("/repos/o/r/git/refs", api.paths("POST"))
+    def test_opens_a_pull_request_from_a_new_branch_on_the_checked_out_commit(self) -> None:
+        api = FakeApi()
+        self.assertEqual(self.run_publish(api), 7)
+        self.assertEqual(api.payload("POST", "/git/commits")["parents"], [OLD_SHA])
+        self.assertEqual(api.payload("POST", "/git/trees")["base_tree"], "tree-of-parent")
+        ref = api.payload("POST", "/git/refs")
+        self.assertEqual(ref, {"ref": "refs/heads/vendor-contracts/upstream-42", "sha": "sha-4"})
         pull = api.payload("POST", "/pulls")
-        self.assertEqual(pull["base"], "main")  # type: ignore[index]
-        self.assertIn("pinned/cut.json", pull["body"])  # type: ignore[index]
-        self.assertEqual(api.paths("POST")[-1], "/repos/o/r/pulls/7/requested_reviewers")
+        self.assertEqual((pull["head"], pull["base"]), ("vendor-contracts/upstream-42", "main"))
+        self.assertIn("pinned/cut.json", pull["body"])
+        # Nothing ever moves an existing branch.
+        self.assertEqual(api.paths("PATCH"), [])
 
-    def test_a_branch_left_by_a_closed_pull_request_is_reset(self) -> None:
+    def test_an_existing_branch_stops_it_before_the_pull_request(self) -> None:
         api = FakeApi(branch_exists=True)
-        self.run_publish(api, pr=None, branch_head=OLD_SHA)
-        ref = api.payload("PATCH", "/git/refs/heads/vendor-contracts/upstream")
-        self.assertEqual(ref["force"], True)  # type: ignore[index]
-
-    def test_a_push_during_the_run_stops_the_reset(self) -> None:
-        api = FakeApi(branch_exists=True, head=NEW_SHA)
-        with self.assertRaises(vc.PublishError):
-            self.run_publish(api, pr=None, branch_head=OLD_SHA)
-        self.assertEqual(api.paths("PATCH"), [])
-
-    def test_a_branch_that_appeared_during_the_run_is_not_reset(self) -> None:
-        api = FakeApi(branch_exists=True)
-        with self.assertRaises(vc.PublishError):
-            self.run_publish(api, pr=None, branch_head=None)
-        self.assertEqual(api.paths("PATCH"), [])
-
-    def test_a_pull_request_reopened_during_the_run_stops_the_reset(self) -> None:
-        api = FakeApi(branch_exists=True, open_prs=1)
-        with self.assertRaises(vc.PublishError):
-            self.run_publish(api, pr=None, branch_head=OLD_SHA)
-        self.assertEqual(api.paths("PATCH"), [])
+        with self.assertRaises(vc.ApiError):
+            self.run_publish(api)
         self.assertNotIn("/repos/o/r/pulls", api.paths("POST"))
+        self.assertEqual(api.paths("PATCH"), [])
 
     def test_the_blob_carries_the_rewritten_file(self) -> None:
         api = FakeApi()
-        self.run_publish(api, pr=None)
+        self.run_publish(api)
         blob = api.payload("POST", "/git/blobs")
-        self.assertEqual(base64.b64decode(blob["content"]), b'{"a": 1}')  # type: ignore[index]
+        self.assertEqual(base64.b64decode(blob["content"]), b'{"a": 1}')
+
+    def test_an_executable_pin_stays_executable(self) -> None:
+        (self.root / "pinned/cut.json").chmod(0o755)
+        api = FakeApi()
+        self.run_publish(api)
+        self.assertEqual(api.payload("POST", "/git/trees")["tree"][0]["mode"], "100755")
 
     def test_the_plan_round_trips(self) -> None:
         plan = self.root / "plan.json"
         vc.write_plan(plan, vc.Report(changes=list(self.changes), errors=[("gone", "404")]))
         self.assertEqual(vc.read_plan(plan), self.changes)
+
+
+class RoundThreeTest(unittest.TestCase):
+    """Defects the third review found."""
+
+    def setUp(self) -> None:
+        self.scratch = tempfile.TemporaryDirectory()
+        self.root = Path(self.scratch.name)
+
+    def tearDown(self) -> None:
+        self.scratch.cleanup()
+
+    def jq_contract(self, name: str = "cut") -> tuple[vc.Contract, ...]:
+        return manifest(
+            {
+                "name": name,
+                "pinned": f"{name}.json",
+                "source": {"url": "https://x.example/spec"},
+                "extract": f"{name}.jq",
+            }
+        )
+
+    def test_a_filter_cannot_read_the_job_environment(self) -> None:
+        (self.root / "env.jq").write_text("{leak: $ENV.VENDOR_CONTRACTS_TEST_SECRET}")
+        upstream = FakeUpstream({"https://x.example/spec": b"{}"})
+        with mock.patch.dict(os.environ, {"VENDOR_CONTRACTS_TEST_SECRET": "s3cret"}):
+            vc.check(self.jq_contract("env"), self.root, upstream.fetch, upstream.heads, "x")
+        self.assertEqual(json.loads((self.root / "env.json").read_text()), {"leak": None})
+
+    def test_pins_in_reserved_directories_are_refused(self) -> None:
+        for pinned in (".vendor-contracts-src/scripts/vendor_contracts.py", ".git/config"):
+            with self.subTest(pinned), self.assertRaises(vc.ManifestError):
+                manifest({"name": "x", "pinned": pinned, "source": {"url": "https://x.example"}})
+
+    def test_a_redirect_to_another_host_drops_the_token(self) -> None:
+        handler = vc._HttpsOnlyRedirects()
+        request = urllib.request.Request(  # noqa: S310 - a fixed https URL, never opened
+            f"{vc.GITHUB_API}/repos/o/r/tarball/main", headers={"Authorization": "Bearer t"}
+        )
+        moved = handler.redirect_request(
+            request, None, 302, "Found", {}, "https://codeload.example/x"
+        )
+        self.assertIsNotNone(moved)
+        self.assertFalse(moved.has_header("Authorization"))  # type: ignore[union-attr]
+        same = handler.redirect_request(request, None, 302, "Found", {}, f"{vc.GITHUB_API}/other")
+        self.assertTrue(same.has_header("Authorization"))  # type: ignore[union-attr]
+
+    def test_an_undecodable_old_pin_is_replaced(self) -> None:
+        (self.root / "cut.jq").write_text("{op: .op}")
+        (self.root / "cut.json").write_bytes(b"\xff\xfe not utf-8")
+        upstream = FakeUpstream({"https://x.example/spec": b'{"op": "a"}'})
+        report = vc.check(self.jq_contract(), self.root, upstream.fetch, upstream.heads, "x")
+        self.assertEqual((report.errors, len(report.changes)), ([], 1))
+
+    def test_decimals_compare_as_written(self) -> None:
+        contract = self.jq_contract()[0]
+        self.assertTrue(
+            vc.has_changed(contract, b'{"n": 1.00000000000000001}', b'{"n": 1.00000000000000002}')
+        )
+        self.assertFalse(vc.has_changed(contract, b'{"n": 1.5}', b'{"n": 1.5}'))
+
+    def test_one_head_per_repository_whatever_its_case(self) -> None:
+        calls: list[str] = []
+
+        def fetch(url: str) -> bytes:
+            calls.append(url)
+            return f"{NEW_SHA}\n".encode()
+
+        heads = vc.head_resolver(fetch)
+        heads("Example-Vendor/OpenAPI")
+        heads("example-vendor/openapi")
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == "__main__":

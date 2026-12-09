@@ -107,9 +107,9 @@ The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hard
 
 ### `vendor-contracts.yml`
 
-Tells a repository when a vendor changes an API it calls directly. The repository pins what it depends on: a copy of the vendor's spec, a jq extract of one, or the SHA-256 of a script the vendor serves at run time. On a schedule, the workflow cuts each one again from upstream. When any differ, it opens one pull request, `vendor-contracts/upstream`, and the repository's own tests decide whether the change breaks anything. While that pull request is open, later runs compare against its branch and add their commits on top, so a fix someone pushed there, and a contract that failed to download this time, both stay. The commits go through the GitHub API, which signs them, and a push to the branch during a run fails the run rather than being overwritten.
+Tells a repository when a vendor changes an API it calls directly. The repository pins what it depends on: a copy of the vendor's spec, a jq extract of one, or the SHA-256 of a script the vendor serves at run time. On a schedule, the workflow cuts each one again from upstream. When any differ, it opens a pull request from a new branch, `vendor-contracts/upstream-<run id>`, and the repository's own tests decide whether the change breaks anything. No run moves an existing branch. While a vendor-contracts pull request is open, later runs open no other and list what they found in the job summary; the next run after it merges or closes picks those changes up. The commit goes through the GitHub API, which signs it.
 
-Only what the repository uses counts. A jq extract changes only when its output changes, so a vendor that publishes a new product in the same spec file opens nothing. The `$source` and `$fetched` values the workflow hands each filter are ignored when comparing, so an unchanged contract keeps the commit it was last reviewed at. A source that can't be read fails the run after the pull request is opened, and the job summary names it.
+Only what the repository uses counts. A jq extract changes only when its output changes, so a vendor that publishes a new product in the same spec file opens nothing. The `$source`, `$fetched` and `$<input>Source` values the workflow hands each filter are ignored when comparing, as top-level keys of the filter's object, so an unchanged contract keeps the commit it was last reviewed at. A source that can't be read fails the run after the pull request is opened, and the job summary names it.
 
 Vendor SDKs installed from a lockfile don't belong here: Dependabot already tracks them.
 
@@ -142,7 +142,7 @@ contracts:
     extract: sha256
 ```
 
-A jq filter prints one JSON object. It receives `$source` (a permalink to the commit it read) and `$fetched` (the UTC date); record them as top-level keys so the pinned file says where it came from. Those keys are the only ones a change ignores.
+A jq filter prints one JSON object. It receives `$source` (a permalink to the commit it read), `$fetched` (the UTC date) and, for each extra input, `$<input>Source`; record them as top-level keys so the pinned file says where it came from. Those top-level keys are the only ones a change ignores. Filters run with only `PATH` in their environment, and pins may not sit under `.git/` or `.vendor-contracts-src/`.
 
 #### Inputs
 
@@ -150,7 +150,6 @@ A jq filter prints one JSON object. It receives `$source` (a permalink to the co
 |---------------------|--------|--------------------------------|-------------|
 | `manifest`          | string | `.github/vendor-contracts.yaml` | The caller's manifest |
 | `title-prefix`      | string | `chore(vendor-contracts)`      | Conventional Commits type and scope for the pull request title and commit |
-| `reviewers`         | string | `''`                           | Comma-separated GitHub users to request review from |
 | `octo-sts-identity` | string | `vendor-contracts`             | The caller's trust policy under `.github/chainguard/` |
 
 #### What the caller needs

@@ -1,8 +1,8 @@
 # Vendor contracts reusable workflow. Re-cuts every vendor contract the caller
-# pins from its upstream source, and opens or updates one pull request when
-# any of them changed. A contract is a copy of a vendor's spec, a jq extract
-# of one, or the SHA-256 of a script the vendor serves at run time. The
-# caller's own tests then decide whether the change breaks anything.
+# pins from its upstream source, and opens a pull request when any of them
+# changed. A contract is a copy of a vendor's spec, a jq extract of one, or
+# the SHA-256 of a script the vendor serves at run time. The caller's own
+# tests then decide whether the change breaks anything.
 # scripts/vendor_contracts.py documents the manifest and what counts as a
 # change; the README has a manifest example.
 #
@@ -21,10 +21,14 @@
 #         contents: read
 #         id-token: write
 #
-# Later runs add commits on top of the open pull request, so fixes pushed to
-# it stay. The pull request is opened with an oce-ci-bot token from octo-sts,
-# because one opened with GITHUB_TOKEN starts none of the caller's checks.
-# The caller needs oce-ci-bot installed and a trust policy at
+# Each pull request comes from a new branch, vendor-contracts/upstream-<run
+# id>, cut from the default branch, so no run ever moves a branch someone may
+# be using. While one is open, later runs open no other and name what they
+# found in the job summary instead.
+#
+# The pull request is opened with an oce-ci-bot token from octo-sts, because
+# one opened with GITHUB_TOKEN starts none of the caller's checks. The caller
+# needs oce-ci-bot installed and a trust policy at
 # .github/chainguard/vendor-contracts.sts.yaml that admits only its own
 # calling workflow on main. This workflow is public, so any repository can
 # call it; the caller's workflow_ref pin is what keeps others out:
@@ -52,10 +56,6 @@ on:
         description: Conventional Commits type and scope for the pull request title and commit
         type: string
         default: chore(vendor-contracts)
-      reviewers:
-        description: Comma-separated GitHub users to request review from
-        type: string
-        default: ''
       octo-sts-identity:
         description: The caller's trust policy name under .github/chainguard/
         type: string
@@ -72,47 +72,19 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    # Two runs must never write the pull request branch at once. A run left
-    # waiting may be dropped for a newer one, which does the same work.
+    # One run at a time per repository. A run left waiting may be dropped for
+    # a newer one, which does the same work.
     concurrency:
       group: vendor-contracts-${{ github.repository }}
       cancel-in-progress: false
     defaults:
       run:
         shell: bash
-    env:
-      BRANCH: vendor-contracts/upstream
     steps:
-    # Every run needs it to look up the open pull request, so mint it first.
-    - name: Mint a write token
-      id: token
-      uses: octo-sts/action@v1.1.1
-      with:
-        scope: ${{ github.repository }}
-        identity: ${{ inputs.octo-sts-identity }}
-        domain: octo-sts-227113956955.us-central1.run.app
-
-    - name: Find the open pull request
-      id: pr
-      env:
-        GH_TOKEN: ${{ steps.token.outputs.token }}
-        REPOSITORY: ${{ github.repository }}
-      # A fork's pull request can use the same branch name; only ours counts.
-      # The branch head goes to publish, which resets the branch only if it
-      # has not moved since.
-      run: |
-        number=$(gh pr list --repo "$REPOSITORY" --head "$BRANCH" --state open \
-          --json number,isCrossRepository \
-          --jq '[.[] | select(.isCrossRepository | not)][0].number // ""')
-        head=$(gh api "repos/${REPOSITORY}/git/ref/heads/${BRANCH}" --jq .object.sha 2>/dev/null || true)
-        printf 'number=%s\nbranch-head=%s\n' "$number" "$head" >> "$GITHUB_OUTPUT"
-
-    # With an open pull request, check its branch: the comparison then starts
-    # from what the pull request already proposes, and commits pushed to it stay.
     - name: Check out the caller
       uses: actions/checkout@v7
       with:
-        ref: ${{ steps.pr.outputs.number != '' && env.BRANCH || github.event.repository.default_branch }}
+        ref: ${{ github.event.repository.default_branch }}
         persist-credentials: false
 
     # job.workflow_sha is the commit the caller pinned, so the script always
@@ -126,6 +98,15 @@ jobs:
         sparse-checkout: scripts
         persist-credentials: false
 
+    # Run the script from outside the tree whose files it rewrites.
+    - name: Move the script out of the checkout
+      run: |
+        script="${RUNNER_TEMP}/vendor-contracts/vendor_contracts.py"
+        mkdir -p "${RUNNER_TEMP}/vendor-contracts"
+        mv .vendor-contracts-src/scripts/vendor_contracts.py "$script"
+        rm -rf .vendor-contracts-src
+        printf 'SCRIPT=%s\n' "$script" >> "$GITHUB_ENV"
+
     - name: Read the manifest
       env:
         MANIFEST: ${{ inputs.manifest }}
@@ -137,39 +118,55 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
-        python3 .vendor-contracts-src/scripts/vendor_contracts.py check \
+        python3 "$SCRIPT" check \
           --manifest "${RUNNER_TEMP}/vendor-contracts.json" \
           --plan "${RUNNER_TEMP}/vendor-contracts-plan.json" \
           --github-output "$GITHUB_OUTPUT" \
           --summary "$GITHUB_STEP_SUMMARY"
 
-    # The commit goes through the API, so GitHub signs it, and its parent is
-    # the commit checked out above: a push since then fails this step.
-    - name: Commit to the pull request
+    - name: Mint a write token
+      id: token
+      if: steps.check.outputs.changed == 'true'
+      uses: octo-sts/action@v1.1.1
+      with:
+        scope: ${{ github.repository }}
+        identity: ${{ inputs.octo-sts-identity }}
+        domain: octo-sts-227113956955.us-central1.run.app
+
+    # A fork's pull request can use the same branch prefix; only ours counts.
+    - name: Find an open vendor-contracts pull request
+      id: open
       if: steps.check.outputs.changed == 'true'
       env:
         GH_TOKEN: ${{ steps.token.outputs.token }}
         REPOSITORY: ${{ github.repository }}
-        BASE: ${{ github.event.repository.default_branch }}
-        PR: ${{ steps.pr.outputs.number }}
-        BRANCH_HEAD: ${{ steps.pr.outputs.branch-head }}
-        TITLE_PREFIX: ${{ inputs.title-prefix }}
-        REVIEWERS: ${{ inputs.reviewers }}
       run: |
-        set -- --plan "${RUNNER_TEMP}/vendor-contracts-plan.json" \
-          --repository "$REPOSITORY" --branch "$BRANCH" --base "$BASE" \
-          --parent "$(git rev-parse HEAD)" \
-          --title-prefix "$TITLE_PREFIX" --reviewers "$REVIEWERS"
-        if [ -n "$PR" ]; then
-          set -- "$@" --pr "$PR"
+        number=$(gh pr list --repo "$REPOSITORY" --state open --limit 200 \
+          --json number,headRefName,isCrossRepository \
+          --jq '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith("vendor-contracts/")))][0].number // ""')
+        printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+        if [ -n "$number" ]; then
+          printf '\nPull request #%s is still open, so this run opened no other. It picks up the changes above once that one merges or closes.\n' "$number" >> "$GITHUB_STEP_SUMMARY"
         fi
-        if [ -n "$BRANCH_HEAD" ]; then
-          set -- "$@" --branch-head "$BRANCH_HEAD"
-        fi
-        python3 .vendor-contracts-src/scripts/vendor_contracts.py publish "$@"
 
-    # Fail after the commit, so one unreachable source does not hold back
-    # the contracts that were read.
+    # The commit goes through the API, so GitHub signs it. Creating the branch
+    # fails if it already exists, so nothing is overwritten.
+    - name: Open the pull request
+      if: steps.check.outputs.changed == 'true' && steps.open.outputs.number == ''
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        BASE: ${{ github.event.repository.default_branch }}
+        BRANCH: vendor-contracts/upstream-${{ github.run_id }}
+        TITLE_PREFIX: ${{ inputs.title-prefix }}
+      run: |
+        python3 "$SCRIPT" publish \
+          --plan "${RUNNER_TEMP}/vendor-contracts-plan.json" \
+          --repository "$REPOSITORY" --branch "$BRANCH" --base "$BASE" \
+          --parent "$(git rev-parse HEAD)" --title-prefix "$TITLE_PREFIX"
+
+    # Fail after the pull request, so one unreachable source does not hold
+    # back the contracts that were read.
     - name: Fail on contracts that could not be read
       if: steps.check.outputs.errors != '0'
       env:

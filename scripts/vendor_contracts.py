@@ -13,21 +13,23 @@ names a pinned file, the upstream source it was cut from, and how to cut it:
 A jq filter prints one JSON object. It gets `$source` (a permalink to what it
 read) and `$fetched` (the UTC date), and for each extra input `<key>` a
 `--slurpfile <key>` and `$<key>Source`. Those values change on every run, so
-as top-level keys of the object they never count as a change: a contract
+as top-level keys of the object (`source`, `fetched`, `<key>Source`) they
+never count as a change: a contract
 changes only when the rest of its output does. A contract that did not change
 keeps its file untouched, so its recorded commit stays the one the repository
 last reviewed.
 
 `check` rewrites the changed files and writes a plan. `publish` commits them
-through the GitHub API to one pull request branch: on top of the open pull
-request's branch when there is one, so commits pushed there stay, and the
-repository's own tests decide whether the change breaks anything.
+through the GitHub API to a new branch and opens a pull request from it; the
+workflow skips that while an earlier one is still open. The repository's own
+tests decide whether the change breaks anything.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import decimal
 import hashlib
 import json
 import logging
@@ -57,6 +59,9 @@ INPUT_KEY_RE = re.compile(r"^[a-z][A-Za-z0-9]*$")
 GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 API_TIMEOUT_S = 30
 REGULAR_FILE_MODE = "100644"
+EXECUTABLE_FILE_MODE = "100755"
+# The workflow checks its own script out here, and git keeps its state here.
+RESERVED_DIRS = frozenset({".git", ".vendor-contracts-src"})
 
 logger = logging.getLogger("vendor_contracts")
 
@@ -76,10 +81,6 @@ class FetchError(RuntimeError):
 
 class ExtractError(ValueError):
     """A jq filter did not produce exactly one JSON document."""
-
-
-class PublishError(RuntimeError):
-    """The pull request branch changed during the run, so publishing would overwrite it."""
 
 
 class ApiError(RuntimeError):
@@ -104,7 +105,11 @@ class _HttpsOnlyRedirects(urllib.request.HTTPRedirectHandler):
     ) -> urllib.request.Request | None:
         if urllib.parse.urlsplit(newurl).scheme != "https":
             raise FetchError(f"{req.full_url} redirected off https to {newurl}")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+        # urllib copies every header to the new request; keep a token on its own host only.
+        if new is not None and urllib.parse.urlsplit(newurl).netloc != req.host:
+            new.remove_header("Authorization")
+        return new
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -160,6 +165,8 @@ def _relative_path(value: str, where: str) -> Path:
     path = Path(value)
     if path.is_absolute() or ".." in path.parts:
         raise ManifestError(f"{where}: `{value}` must be a path inside the repository")
+    if path.parts and path.parts[0] in RESERVED_DIRS:
+        raise ManifestError(f"{where}: `{value}` is inside {path.parts[0]}/, which is reserved")
     return path
 
 
@@ -269,7 +276,14 @@ def run_jq(
         ]
     arguments += ["-f", str(filter_path), str(source_file)]
     # The filter and arguments come from the calling repository's own manifest.
-    result = subprocess.run(arguments, capture_output=True, check=True, timeout=JQ_TIMEOUT_S)  # noqa: S603
+    # PATH only: the job's environment holds the OIDC token request credentials.
+    result = subprocess.run(  # noqa: S603
+        arguments,
+        capture_output=True,
+        check=True,
+        timeout=JQ_TIMEOUT_S,
+        env={"PATH": os.environ.get("PATH", "")},
+    )
     return result.stdout
 
 
@@ -304,6 +318,11 @@ def recut(
     return output, source
 
 
+def _parse_exact(raw: bytes) -> object:
+    """Parse with decimals kept as written, so 1.00000000000000001 and ...02 differ."""
+    return json.loads(raw, parse_float=lambda text: {"$decimal": str(decimal.Decimal(text))})
+
+
 def _canonical(document: object, keys: frozenset[str]) -> str:
     """Serialize without the injected keys, so true and 1 differ but key order does not."""
     if isinstance(document, dict):
@@ -317,11 +336,11 @@ def has_changed(contract: Contract, old: bytes | None, new: bytes) -> bool:
     if contract.extract is None or contract.extract == SHA256:
         return old != new
     try:
-        old_document = json.loads(old)
-    except json.JSONDecodeError:
+        old_document = _parse_exact(old)
+    except ValueError:  # also UnicodeDecodeError: an unreadable pin is replaced
         return True
     keys = contract.injected_keys()
-    return _canonical(old_document, keys) != _canonical(json.loads(new), keys)
+    return _canonical(old_document, keys) != _canonical(_parse_exact(new), keys)
 
 
 def pinned_path(root: Path, contract: Contract) -> Path:
@@ -397,12 +416,14 @@ def head_resolver(fetch: Fetcher) -> HeadResolver:
     heads: dict[str, str] = {}
 
     def resolve_head(repo: str) -> str:
-        if repo not in heads:
+        # GitHub names are case-insensitive; one key keeps every file on one commit.
+        key = repo.lower()
+        if key not in heads:
             sha = fetch(f"{GITHUB_API}/repos/{repo}/commits/HEAD").decode().strip()
             if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
                 raise FetchError(f"{repo}: the head is not a commit SHA")
-            heads[repo] = sha
-        return heads[repo]
+            heads[key] = sha
+        return heads[key]
 
     return resolve_head
 
@@ -431,7 +452,8 @@ def pr_body(changes: Sequence[Change]) -> str:
             " workflow re-cut them from upstream; nobody edited them by hand.",
             "This repository's tests decide whether the change breaks anything. When they"
             " pass and the diff needs no code change, merge it. Otherwise push the fix to"
-            " this branch: later runs add their commits on top of it.",
+            " this branch. While this pull request is open, later runs open no other; a"
+            " change they find waits until this one merges or closes.",
             change_list(changes),
         ]
     )
@@ -441,30 +463,8 @@ def title(prefix: str, changes: Sequence[Change]) -> str:
     return f"{prefix}: re-cut {', '.join(change.name for change in changes)} from upstream"
 
 
-def _move_branch(
-    api: Api, repository: str, branch: str, sha: str, expected_head: str | None
-) -> None:
-    """Point a branch with no open pull request at a fresh commit, creating it if missing.
-
-    `expected_head` is the branch head the run saw before downloading, or None when
-    the branch did not exist. A pull request opened, or a push made, since then
-    refuses the reset rather than discarding that work.
-    """
-    owner = repository.split("/")[0]
-    head = urllib.parse.quote(f"{owner}:{branch}", safe="")
-    if api("GET", f"/repos/{repository}/pulls?state=open&head={head}", None):
-        raise PublishError(f"a pull request from {branch} opened during the run")
-    ref = f"/repos/{repository}/git/refs/heads/{branch}"
-    try:
-        current = api("GET", ref, None)
-    except ApiError as error:
-        if error.status != 404 or expected_head is not None:
-            raise
-        api("POST", f"/repos/{repository}/git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
-        return
-    if _sha(_field(current, "object")) != expected_head:
-        raise PublishError(f"{branch} moved during the run")
-    api("PATCH", ref, {"sha": sha, "force": True})
+def _file_mode(path: Path) -> str:
+    return EXECUTABLE_FILE_MODE if path.stat().st_mode & 0o111 else REGULAR_FILE_MODE
 
 
 def publish(
@@ -476,28 +476,26 @@ def publish(
     branch: str,
     base: str,
     parent: str,
-    pr: int | None,
     title_prefix: str,
-    reviewers: Sequence[str] = (),
-    branch_head: str | None = None,
 ) -> int:
-    """Commit the changed files onto `parent` and point the pull request at it.
+    """Commit the changed files onto `parent` on a new branch, and open a pull request.
 
-    With an open pull request, `parent` is its branch head and the ref moves only
-    forward, so a push made since the checkout fails this step instead of being lost.
+    Creating the ref fails when the branch exists, so no run ever moves a branch
+    someone else may be using.
     """
     if not changes:
         raise ValueError("nothing to publish")
     entries = []
     for change in changes:
-        content = base64.b64encode((root / change.pinned).read_bytes()).decode()
+        path = root / change.pinned
+        content = base64.b64encode(path.read_bytes()).decode()
         blob = api(
             "POST", f"/repos/{repository}/git/blobs", {"content": content, "encoding": "base64"}
         )
         entries.append(
             {
                 "path": str(change.pinned),
-                "mode": REGULAR_FILE_MODE,
+                "mode": _file_mode(path),
                 "type": "blob",
                 "sha": _sha(blob),
             }
@@ -511,16 +509,11 @@ def publish(
         f"/repos/{repository}/git/commits",
         {"message": message, "tree": _sha(tree), "parents": [parent]},
     )
-    if pr is not None:
-        api(
-            "PATCH",
-            f"/repos/{repository}/git/refs/heads/{branch}",
-            {"sha": _sha(commit), "force": False},
-        )
-        comment = f"A later run re-cut more contracts:\n\n{change_list(changes)}"
-        api("POST", f"/repos/{repository}/issues/{pr}/comments", {"body": comment})
-        return pr
-    _move_branch(api, repository, branch, _sha(commit), branch_head)
+    api(
+        "POST",
+        f"/repos/{repository}/git/refs",
+        {"ref": f"refs/heads/{branch}", "sha": _sha(commit)},
+    )
     created = api(
         "POST",
         f"/repos/{repository}/pulls",
@@ -534,12 +527,6 @@ def publish(
     number = _field(created, "number")
     if not isinstance(number, int):
         raise ApiError(0, "the new pull request has no number")
-    if reviewers:
-        api(
-            "POST",
-            f"/repos/{repository}/pulls/{number}/requested_reviewers",
-            {"reviewers": list(reviewers)},
-        )
     return number
 
 
@@ -629,10 +616,7 @@ def run_publish(args: argparse.Namespace) -> None:
         branch=args.branch,
         base=args.base,
         parent=args.parent,
-        pr=args.pr,
         title_prefix=args.title_prefix,
-        reviewers=tuple(name for name in args.reviewers.split(",") if name.strip()),
-        branch_head=args.branch_head or None,
     )
     logger.info("Published vendor contracts", extra={"pull_request": number})
 
@@ -649,15 +633,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     publish_parser = commands.add_parser("publish", help="Commit the plan's files to the PR")
     publish_parser.add_argument("--plan", required=True, type=Path)
     publish_parser.add_argument("--repository", required=True, help="owner/repo")
-    publish_parser.add_argument("--branch", required=True, help="The pull request branch")
+    publish_parser.add_argument("--branch", required=True, help="A branch that does not exist yet")
     publish_parser.add_argument("--base", required=True, help="The pull request's base branch")
     publish_parser.add_argument("--parent", required=True, help="The commit that was checked out")
-    publish_parser.add_argument("--pr", type=int, help="The open pull request, if any")
-    publish_parser.add_argument(
-        "--branch-head", default="", help="The branch head seen before downloading, if any"
-    )
     publish_parser.add_argument("--title-prefix", required=True)
-    publish_parser.add_argument("--reviewers", default="", help="Comma-separated logins")
     for sub in (check_parser, publish_parser):
         sub.add_argument("--root", default=Path(), type=Path, help="The caller's checkout")
     return parser.parse_args(argv)
