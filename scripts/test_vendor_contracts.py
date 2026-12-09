@@ -474,6 +474,29 @@ class PublishTest(unittest.TestCase):
         self.run_publish(api)
         self.assertEqual(api.payload("POST", "/git/trees")["tree"][0]["mode"], "100755")
 
+    def test_a_title_too_long_for_github_falls_back_to_a_count(self) -> None:
+        self.changes = [
+            vc.Change(
+                f"example-vendor-contract-{n:02}", Path("pinned/cut.json"), "https://x.example/a"
+            )
+            for n in range(12)
+        ]
+        api = FakeApi()
+        self.run_publish(api)
+        pull = api.payload("POST", "/pulls")
+        self.assertLessEqual(len(pull["title"]), vc.MAX_TITLE_CHARS)
+        self.assertEqual(
+            pull["title"], "chore(vendor-contracts): re-cut 12 vendor contracts from upstream"
+        )
+        # The body still names every one.
+        self.assertIn("example-vendor-contract-11", pull["body"])
+
+    def test_a_short_title_names_the_contracts(self) -> None:
+        self.assertEqual(
+            vc.title("chore(vendor-contracts)", self.changes),
+            "chore(vendor-contracts): re-cut cut from upstream",
+        )
+
     def test_the_plan_round_trips(self) -> None:
         plan = self.root / "plan.json"
         vc.write_plan(plan, vc.Report(changes=list(self.changes), errors=[("gone", "404")]))

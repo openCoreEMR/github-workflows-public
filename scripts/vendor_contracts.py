@@ -60,6 +60,8 @@ GITHUB_REPO_RE = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 API_TIMEOUT_S = 30
 REGULAR_FILE_MODE = "100644"
 EXECUTABLE_FILE_MODE = "100755"
+# GitHub refuses a longer pull request title with a 422.
+MAX_TITLE_CHARS = 256
 # The workflow checks its own script out here, and git keeps its state here.
 RESERVED_DIRS = frozenset({".git", ".vendor-contracts-src"})
 
@@ -477,7 +479,11 @@ def pr_body(changes: Sequence[Change]) -> str:
 
 
 def title(prefix: str, changes: Sequence[Change]) -> str:
-    return f"{prefix}: re-cut {', '.join(change.name for change in changes)} from upstream"
+    """Name the changed contracts, or count them when the names would not fit."""
+    named = f"{prefix}: re-cut {', '.join(change.name for change in changes)} from upstream"
+    if len(named) <= MAX_TITLE_CHARS:
+        return named
+    return f"{prefix}: re-cut {len(changes)} vendor contracts from upstream"
 
 
 def _file_mode(path: Path) -> str:
