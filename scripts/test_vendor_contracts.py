@@ -581,10 +581,6 @@ class RoundThreeTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def reader(body: bytes, error: Exception | None = None) -> Callable[[int], bytes]:
     def read(amount: int) -> bytes:
         if error is not None:
@@ -611,3 +607,7 @@ class ReadBodyTest(unittest.TestCase):
         broken = reader(b"", http.client.IncompleteRead(b"partial"))
         with self.assertRaises(vc.FetchError):
             vc.read_body(broken, None, self.URL)
+
+
+if __name__ == "__main__":
+    unittest.main()

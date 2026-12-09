@@ -386,7 +386,7 @@ def check(
                 else ""
             )
             report.errors.append((contract.name, f"{error} {detail}".strip()))
-            logger.error("Could not re-cut a contract", extra={"contract": contract.name})
+            logger.error("Could not re-cut %s: %s", contract.name, report.errors[-1][1])
             continue
         if change is not None:
             report.changes.append(change)
@@ -629,12 +629,10 @@ def run_check(args: argparse.Namespace) -> None:
         with args.summary.open("a", encoding="utf-8") as handle:
             handle.write(summary(report, len(contracts)))
     logger.info(
-        "Checked vendor contracts",
-        extra={
-            "total": len(contracts),
-            "changed": len(report.changes),
-            "failed": len(report.errors),
-        },
+        "Checked %d vendor contracts: %d changed, %d failed",
+        len(contracts),
+        len(report.changes),
+        len(report.errors),
     )
 
 
@@ -652,7 +650,7 @@ def run_publish(args: argparse.Namespace) -> None:
         parent=args.parent,
         title_prefix=args.title_prefix,
     )
-    logger.info("Published vendor contracts", extra={"pull_request": number})
+    logger.info("Opened pull request #%d", number)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
