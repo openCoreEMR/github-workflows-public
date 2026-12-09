@@ -31,6 +31,7 @@ import argparse
 import base64
 import decimal
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -420,14 +421,24 @@ def http_fetcher(token: str | None) -> Fetcher:
         request = urllib.request.Request(url, headers=headers)  # noqa: S310 - https checked above
         try:
             with opener.open(request, timeout=FETCH_TIMEOUT_S) as response:
-                body: bytes = response.read(MAX_SOURCE_BYTES + 1)
-        except OSError as error:
+                return read_body(response.read, response.headers.get("Content-Length"), url)
+        except (OSError, http.client.HTTPException) as error:
             raise FetchError(f"{url}: {error}") from error
-        if len(body) > MAX_SOURCE_BYTES:
-            raise FetchError(f"{url}: larger than {MAX_SOURCE_BYTES} bytes")
-        return body
 
     return fetch
+
+
+def read_body(read: Callable[[int], bytes], length: str | None, url: str) -> bytes:
+    """Read at most MAX_SOURCE_BYTES, refusing a body that differs from its Content-Length."""
+    try:
+        body = read(MAX_SOURCE_BYTES + 1)
+    except http.client.HTTPException as error:
+        raise FetchError(f"{url}: {error!r}") from error
+    if len(body) > MAX_SOURCE_BYTES:
+        raise FetchError(f"{url}: larger than {MAX_SOURCE_BYTES} bytes")
+    if length is not None and length.isdigit() and int(length) != len(body):
+        raise FetchError(f"{url}: incomplete, {len(body)} of {length} bytes")
+    return body
 
 
 def head_resolver(fetch: Fetcher) -> HeadResolver:

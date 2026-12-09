@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import tempfile
 import unittest
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -581,3 +583,31 @@ class RoundThreeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def reader(body: bytes, error: Exception | None = None) -> Callable[[int], bytes]:
+    def read(amount: int) -> bytes:
+        if error is not None:
+            raise error
+        return body[:amount]
+
+    return read
+
+
+class ReadBodyTest(unittest.TestCase):
+    URL = "https://x.example/a"
+
+    def test_a_complete_body_is_returned(self) -> None:
+        self.assertEqual(vc.read_body(reader(b"abc"), "3", self.URL), b"abc")
+
+    def test_a_body_without_a_length_is_returned(self) -> None:
+        self.assertEqual(vc.read_body(reader(b"abc"), None, self.URL), b"abc")
+
+    def test_a_body_shorter_than_its_length_is_refused(self) -> None:
+        with self.assertRaisesRegex(vc.FetchError, "20 of 100"):
+            vc.read_body(reader(b"x" * 20), "100", self.URL)
+
+    def test_a_connection_closed_mid_body_is_a_fetch_error(self) -> None:
+        broken = reader(b"", http.client.IncompleteRead(b"partial"))
+        with self.assertRaises(vc.FetchError):
+            vc.read_body(broken, None, self.URL)
