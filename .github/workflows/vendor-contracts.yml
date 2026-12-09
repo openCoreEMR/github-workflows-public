@@ -1,0 +1,147 @@
+# Vendor contracts reusable workflow. Re-cuts every vendor contract the caller
+# pins from its upstream source, and opens or updates one pull request when
+# any of them changed. A contract is a copy of a vendor's spec, a jq extract
+# of one, or the SHA-256 of a script the vendor serves at run time. The
+# caller's own tests then decide whether the change breaks anything.
+# scripts/vendor_contracts.py documents the manifest and what counts as a
+# change; the README has a manifest example.
+#
+# Recommended caller stanza:
+#
+#   name: Vendor contracts
+#   on:
+#     schedule:
+#       - cron: '23 9 * * 1'
+#     workflow_dispatch:
+#   permissions: {}
+#   jobs:
+#     vendor-contracts:
+#       uses: openCoreEMR/github-workflows-public/.github/workflows/vendor-contracts.yml@<tag>
+#       permissions:
+#         contents: read
+#         id-token: write
+#
+# The pull request is opened with an oce-ci-bot token from octo-sts, because
+# a pull request opened with GITHUB_TOKEN starts none of the caller's checks.
+# The caller needs oce-ci-bot installed and a trust policy at
+# .github/chainguard/vendor-contracts.sts.yaml that admits only its own
+# calling workflow on main. This workflow is public, so any repository can
+# call it; the caller's workflow_ref pin is what keeps others out:
+#
+#   issuer: https://token.actions.githubusercontent.com
+#   subject_pattern: 'repo:openCoreEMR[/@].*'
+#   app: oce-ci-bot
+#   claim_pattern:
+#     repository_owner_id: '206245971'
+#     job_workflow_ref: 'openCoreEMR/github-workflows-public/\.github/workflows/vendor-contracts\.yml@.*'
+#     workflow_ref: 'openCoreEMR/<repo>/\.github/workflows/vendor-contracts\.yml@refs/heads/main'
+#   permissions:
+#     contents: write
+#     pull_requests: write
+name: Vendor contracts (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      manifest:
+        description: The caller's manifest of vendor contracts
+        type: string
+        default: .github/vendor-contracts.yaml
+      title-prefix:
+        description: Conventional Commits type and scope for the pull request title and commit
+        type: string
+        default: chore(vendor-contracts)
+      reviewers:
+        description: Comma-separated GitHub users to request review from
+        type: string
+        default: ''
+      octo-sts-identity:
+        description: The caller's trust policy name under .github/chainguard/
+        type: string
+        default: vendor-contracts
+
+permissions: {}
+
+jobs:
+  check:
+    name: vendor-contracts
+    runs-on: ubuntu-24.04
+    # One fetch per source and at most one pull request.
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    # Two runs must never write the pull request branch at once. A run left
+    # waiting may be dropped for a newer one, which does the same work.
+    concurrency:
+      group: vendor-contracts-${{ github.repository }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Check out the caller
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+
+    # job.workflow_sha is the commit the caller pinned, so the script always
+    # matches this workflow file. This repository is public, so no token.
+    - name: Check out this workflow's script
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ job.workflow_repository }}
+        ref: ${{ job.workflow_sha }}
+        path: .vendor-contracts-src
+        sparse-checkout: scripts
+        persist-credentials: false
+
+    - name: Read the manifest
+      env:
+        MANIFEST: ${{ inputs.manifest }}
+      run: yq -o json "$MANIFEST" > "${RUNNER_TEMP}/vendor-contracts.json"
+
+    # GH_TOKEN only raises the API rate limit for the upstream head lookups.
+    - name: Re-cut the contracts
+      id: check
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        python3 .vendor-contracts-src/scripts/vendor_contracts.py \
+          --manifest "${RUNNER_TEMP}/vendor-contracts.json" \
+          --github-output "$GITHUB_OUTPUT" \
+          --summary "$GITHUB_STEP_SUMMARY"
+
+    - name: Mint a write token
+      id: token
+      if: steps.check.outputs.changed == 'true'
+      uses: octo-sts/action@v1.1.1
+      with:
+        scope: ${{ github.repository }}
+        identity: ${{ inputs.octo-sts-identity }}
+        domain: octo-sts-227113956955.us-central1.run.app
+
+    # A later change updates the open pull request in place.
+    - name: Open or update the pull request
+      if: steps.check.outputs.changed == 'true'
+      uses: peter-evans/create-pull-request@v8
+      with:
+        token: ${{ steps.token.outputs.token }}
+        branch: vendor-contracts/upstream
+        delete-branch: true
+        sign-commits: true
+        add-paths: ${{ steps.check.outputs.paths }}
+        commit-message: '${{ inputs.title-prefix }}: re-cut ${{ steps.check.outputs.names }} from upstream'
+        title: '${{ inputs.title-prefix }}: re-cut ${{ steps.check.outputs.names }} from upstream'
+        body: ${{ steps.check.outputs.body }}
+        reviewers: ${{ inputs.reviewers }}
+
+    # Fail after the pull request, so one unreachable source does not hold
+    # back the contracts that were read.
+    - name: Fail on contracts that could not be read
+      if: steps.check.outputs.errors != '0'
+      env:
+        ERRORS: ${{ steps.check.outputs.errors }}
+      run: |
+        printf '%s vendor contracts could not be re-cut; the job summary names them.\n' "$ERRORS"
+        exit 1
