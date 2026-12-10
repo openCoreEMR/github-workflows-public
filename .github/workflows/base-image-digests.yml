@@ -1,0 +1,186 @@
+# Base image digests reusable workflow. Moves each Dockerfile FROM pinned as
+# `tag@sha256:...` to the digest its tag names now, and opens a pull request
+# when any moved. Upstream rebuilds a tag (OS security fixes, and a new Debian
+# release for a tag that names none) without changing it. Dependabot proposes
+# a new digest under an unchanged tag only while GitHub leaves its
+# docker_digest_only_update_suppression experiment off, so without this the
+# pin can freeze. scripts/base_image_digests.py documents which references
+# count; the README has what the caller needs.
+#
+# Recommended caller stanza:
+#
+#   name: Base image digests
+#   on:
+#     schedule:
+#       - cron: '17 9 3 * *'
+#     workflow_dispatch:
+#   permissions: {}
+#   jobs:
+#     base-image-digests:
+#       uses: openCoreEMR/github-workflows-public/.github/workflows/base-image-digests.yml@<tag>
+#       permissions:
+#         contents: read
+#         id-token: write
+#
+# Each pull request comes from a new branch,
+# base-image-digests/refresh-<run id>-<attempt>, cut from the default branch,
+# so no run ever moves a branch someone may be using. While one is open, later
+# runs open no other and name what they found in the job summary instead.
+#
+# The pull request is opened with an oce-ci-bot token from octo-sts, because
+# one opened with GITHUB_TOKEN starts none of the caller's checks. The caller
+# needs oce-ci-bot installed and a trust policy at
+# .github/chainguard/base-image-digests.sts.yaml that admits only its own
+# calling workflow on main. This workflow is public, so any repository can
+# call it; the owner and workflow_ref pins are what keep others out. The
+# subject pattern takes both subject forms, since repositories created after
+# 2026-07-15 get an ID-based one (repo:openCoreEMR@<org id>/<repo>@<repo id>:...),
+# so the branch is pinned through workflow_ref:
+#
+#   issuer: https://token.actions.githubusercontent.com
+#   subject_pattern: 'repo:openCoreEMR[/@].*'
+#   app: oce-ci-bot
+#   claim_pattern:
+#     repository_owner_id: '206245971'
+#     job_workflow_ref: 'openCoreEMR/github-workflows-public/\.github/workflows/base-image-digests\.yml@refs/tags/[0-9.]+'
+#     workflow_ref: 'openCoreEMR/<repo>/\.github/workflows/base-image-digests\.yml@refs/heads/main'
+#   permissions:
+#     contents: write
+#     pull_requests: write
+name: Base image digests (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      dockerfiles:
+        description: Git pathspecs naming the Dockerfiles to check, one per line
+        type: string
+        default: |
+          Dockerfile*
+          **/Dockerfile*
+      title-prefix:
+        description: Conventional Commits type and scope for the pull request title and commit
+        type: string
+        # fix is a visible changelog section, so release-please cuts a release
+        # that ships the rebuilt base.
+        default: fix(deps)
+      octo-sts-identity:
+        description: The caller's trust policy name under .github/chainguard/
+        type: string
+        default: base-image-digests
+
+permissions: {}
+
+jobs:
+  check:
+    name: base-image-digests
+    runs-on: ubuntu-24.04
+    # One HEAD request per pinned image and at most one pull request.
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    # One run at a time per repository. A run left waiting may be dropped for
+    # a newer one, which does the same work.
+    concurrency:
+      group: base-image-digests-${{ github.repository }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+    - name: Check out the caller
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.repository.default_branch }}
+        persist-credentials: false
+
+    # job.workflow_sha is the commit the caller pinned, so the script always
+    # matches this workflow file. This repository is public, so no token.
+    - name: Check out this workflow's script
+      uses: actions/checkout@v7
+      with:
+        repository: ${{ job.workflow_repository }}
+        ref: ${{ job.workflow_sha }}
+        path: .base-image-digests-src
+        sparse-checkout: scripts
+        persist-credentials: false
+
+    # Run the script from outside the tree whose files it rewrites.
+    - name: Move the script out of the checkout
+      run: |
+        script="${RUNNER_TEMP}/base-image-digests/base_image_digests.py"
+        mkdir -p "${RUNNER_TEMP}/base-image-digests"
+        mv .base-image-digests-src/scripts/base_image_digests.py "$script"
+        rm -rf .base-image-digests-src
+        printf 'SCRIPT=%s\n' "$script" >> "$GITHUB_ENV"
+
+    # The registries answer anonymous HEAD requests; no token is needed.
+    - name: Check the pinned digests
+      id: check
+      env:
+        DOCKERFILES: ${{ inputs.dockerfiles }}
+      run: |
+        arguments=()
+        while IFS= read -r pattern; do
+          if [ -n "$pattern" ]; then
+            arguments+=(--pattern "$pattern")
+          fi
+        done <<< "$DOCKERFILES"
+        python3 "$SCRIPT" check "${arguments[@]}" \
+          --plan "${RUNNER_TEMP}/base-image-digests-plan.json" \
+          --github-output "$GITHUB_OUTPUT" \
+          --summary "$GITHUB_STEP_SUMMARY"
+
+    - name: Mint a write token
+      id: token
+      if: steps.check.outputs.changed == 'true'
+      uses: octo-sts/action@v1.1.1
+      with:
+        scope: ${{ github.repository }}
+        identity: ${{ inputs.octo-sts-identity }}
+        domain: octo-sts-227113956955.us-central1.run.app
+
+    # A fork's pull request can use the same branch prefix; only ours counts.
+    - name: Find an open base-image-digests pull request
+      id: open
+      if: steps.check.outputs.changed == 'true'
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+      # --paginate reads every open pull request, however many there are.
+      run: |
+        numbers=$(gh api --paginate "repos/${REPOSITORY}/pulls?state=open&per_page=100" \
+          --jq '.[] | select(.head.repo.full_name == env.REPOSITORY and (.head.ref | startswith("base-image-digests/"))) | .number')
+        number=${numbers%%$'\n'*}
+        printf 'number=%s\n' "$number" >> "$GITHUB_OUTPUT"
+        if [ -n "$number" ]; then
+          printf '\nPull request #%s is still open, so this run opened no other. It picks up the digests above once that one merges or closes.\n' "$number" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    # The commit goes through the API, so GitHub signs it. Creating the branch
+    # fails if it already exists, so nothing is overwritten.
+    - name: Open the pull request
+      if: steps.check.outputs.changed == 'true' && steps.open.outputs.number == ''
+      env:
+        GH_TOKEN: ${{ steps.token.outputs.token }}
+        REPOSITORY: ${{ github.repository }}
+        BASE: ${{ github.event.repository.default_branch }}
+        # A re-run keeps the run id; the attempt keeps its branch new.
+        BRANCH: base-image-digests/refresh-${{ github.run_id }}-${{ github.run_attempt }}
+        TITLE_PREFIX: ${{ inputs.title-prefix }}
+      run: |
+        python3 "$SCRIPT" publish \
+          --plan "${RUNNER_TEMP}/base-image-digests-plan.json" \
+          --repository "$REPOSITORY" --branch "$BRANCH" --base "$BASE" \
+          --parent "$(git rev-parse HEAD)" --title-prefix "$TITLE_PREFIX"
+
+    # Fail after the pull request, so one unreachable registry does not hold
+    # back the pins that were read.
+    - name: Fail on images or files that could not be read
+      if: steps.check.outputs.errors != '0'
+      env:
+        ERRORS: ${{ steps.check.outputs.errors }}
+      run: |
+        printf '%s pinned base images or Dockerfiles could not be read; the job summary names them.\n' "$ERRORS"
+        exit 1

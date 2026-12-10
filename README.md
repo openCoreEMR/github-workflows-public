@@ -15,6 +15,7 @@ When invoking these reusable workflows, the **caller** must declare the permissi
 | Workflow | Required caller permissions |
 |----------|-----------------------------|
 | `actionlint.yml` | `contents: read` |
+| `base-image-digests.yml` | `contents: read`, `id-token: write` |
 | `conventional-pr-title.yml` | `pull-requests: read` |
 | `dclint.yml` | `contents: read` |
 | `hadolint.yml` | `contents: read` |
@@ -104,6 +105,26 @@ Secrets:
 Callers in the `openCoreEMR` org should use `secrets: inherit`. The reusable workflow reads the org variable `RELEASE_PLEASE_CLIENT_ID` (auto-inherited) and the org secret `RELEASE_PLEASE_PRIVATE_KEY` (forwarded by `inherit`), mints a short-lived App installation token, and uses it for checkout and release-please. PRs opened by the App identity trigger downstream `pull_request` workflows; PRs opened by the default `GITHUB_TOKEN` do not (GitHub anti-recursion).
 
 The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
+
+### `base-image-digests.yml`
+
+Keeps a Dockerfile's base images current when upstream rebuilds a tag without changing it. A `FROM` line pinned as `tag@sha256:…` keeps building the bytes it was pinned to, while the tag moves on to rebuilds that carry OS security fixes, and eventually a new Debian release when the tag names none. Dependabot proposes a new digest under an unchanged tag only while GitHub leaves its `docker_digest_only_update_suppression` experiment off, so this workflow does not rely on it. Where Dependabot does open the same move, whichever pull request merges first leaves the other with nothing to change. On a schedule, the workflow asks each image's registry which digest the tag names now and, when any moved, opens a pull request from a new branch, `base-image-digests/refresh-<run id>-<attempt>`, that moves the pins. The commit goes through the GitHub API, which signs it. The default `fix(deps)` title makes release-please cut a release that ships the rebuilt base. While one is open, later runs open no other and list what they found in the job summary.
+
+It reads every `FROM` in the tracked files matching the `dockerfiles` pathspecs. Only a reference written `[registry/]repository:tag@sha256:<hex>` counts; a stage name and `scratch` are left alone, and any other reference (no tag, no digest, a build argument) is listed as skipped in the job summary. Each lookup is a manifest `HEAD` request, which Docker Hub does not count against its pull limit, with an anonymous token where the registry asks for one, so it covers public images only. An image that can't be resolved fails the run after the pull request is opened, and the job summary names it. Building the image is what checks the new digest: BuildKit refuses bytes that do not match it.
+
+#### Inputs
+
+| Name                | Type   | Default                          | Description |
+|---------------------|--------|----------------------------------|-------------|
+| `dockerfiles`       | string | `Dockerfile*` and `**/Dockerfile*` | Git pathspecs naming the Dockerfiles, one per line |
+| `title-prefix`      | string | `fix(deps)`                      | Conventional Commits type and scope for the pull request title and commit |
+| `octo-sts-identity` | string | `base-image-digests`             | The caller's trust policy under `.github/chainguard/` |
+
+#### What the caller needs
+
+- `oce-ci-bot` installed on the repository, and a trust policy at `.github/chainguard/base-image-digests.sts.yaml`. The workflow's header shows one. The pull request comes from that app's token because a pull request opened with `GITHUB_TOKEN` starts none of the repository's checks. This workflow is public, so the policy's pins to the caller's own workflow on `main` are what keep other repositories from using it.
+- A `uses:` line pinned to a release tag of this repository, such as `@1.7.0`. The header's policy admits this workflow only at a numeric tag (`refs/tags/[0-9.]+`). Under a branch or a `v`-prefixed tag the check still runs, but the first run that finds a moved digest fails when octo-sts refuses the token.
+- A pull request check that builds the image, so a rebuilt base that breaks the build turns the pull request red.
 
 ### `vendor-contracts.yml`
 
