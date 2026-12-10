@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.6.0...1.7.0) (2026-12-10)
+
+
+### Features
+
+* **base-image-digests:** add workflow to refresh base image digests ([7ba9d30](https://github.com/openCoreEMR/github-workflows-public/commit/7ba9d3081e1e477c861ca4e68149c9ab2cdd22c9))
+
 ## [1.6.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.5.0...1.6.0) (2026-12-09)
 
 
