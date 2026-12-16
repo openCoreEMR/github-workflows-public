@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.7.0...1.8.0) (2026-12-16)
+
+
+### Features
+
+* **actionlint:** run kjanat/actionlint v1.17.1 from release binary ([44a200c](https://github.com/openCoreEMR/github-workflows-public/commit/44a200c72396299020a14ec5e516b64fdd30c6c5))
+
 ## [1.7.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.6.0...1.7.0) (2026-12-10)
 
 
