@@ -44,15 +44,15 @@ jobs:
   actionlint:
     name: Lint GitHub Actions workflows
     runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
-    # Install the linters from GitHub releases, PyPI and a source build rather
-    # than running the fork as a Docker action. The fork has no action.yml, so
-    # `uses:` builds its Dockerfile from Docker Hub images during job setup,
-    # before any step can sign in, and shared runners get 429s from Docker Hub.
-    # The fork publishes no binaries, so the job builds it. Dependabot does not
-    # see these pins; bump them by hand. When upstream releases the fork's
-    # patches (rhysd/actionlint#654 and #668), use upstream's release binary.
+    # Install the linters from GitHub releases and PyPI, checking each
+    # download against a pinned SHA-256, rather than running a Docker action:
+    # a Docker action pulls from Docker Hub during job setup, before any step
+    # can sign in, and shared runners get 429s from Docker Hub. actionlint
+    # comes from kjanat/actionlint, a maintained fork of rhysd/actionlint that
+    # has released nothing since 1.7.12. Dependabot does not see these pins;
+    # bump them by hand, with the hashes from each release's checksums file.
     env:
-      ACTIONLINT_VERSION: v1.7.12-oce.3
+      ACTIONLINT_VERSION: 1.17.1
       PYFLAKES_VERSION: 3.4.0
       SHELLCHECK_VERSION: v0.11.0
 
@@ -62,22 +62,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check out actionlint
-        uses: actions/checkout@v7
-        with:
-          repository: openCoreEMR/actionlint
-          ref: ${{ env.ACTIONLINT_VERSION }}
-          path: .actionlint
-          persist-credentials: false
-
-      # Build with the latest stable Go, not the fork's `go` directive, which
-      # pins an exact release (1.25.0) that is past end of support and has
-      # standard-library vulnerabilities actionlint's code reaches.
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: stable
-          cache-dependency-path: .actionlint/go.sum
+      - name: Install actionlint
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=amd64 sha=6bfe0f49f0e108b9b23732baf7de63bfa4d89174fa40f9cb98feb9676df3318f ;;
+            aarch64) arch=arm64 sha=81fa498f30f5dfadcc87fff0ff073281703fc56e9b50bc523b415c69aef0cccc ;;
+            *) printf 'Unsupported runner architecture: %s\n' "$(uname -m)" >&2; exit 1 ;;
+          esac
+          tarball="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSLo "$tarball" "https://github.com/kjanat/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_${arch}.tar.gz"
+          printf '%s  %s\n' "$sha" "$tarball" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$tarball" -C "$RUNNER_TEMP/bin" actionlint
+          printf '%s\n' "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Install shellcheck
         run: |
@@ -95,10 +92,6 @@ jobs:
 
       - name: Install pyflakes
         run: pipx install "pyflakes==${PYFLAKES_VERSION}"
-
-      - name: Build actionlint
-        working-directory: .actionlint
-        run: go build -ldflags "-s -w -X github.com/rhysd/actionlint.version=${ACTIONLINT_VERSION}" -o "$RUNNER_TEMP/bin/actionlint" ./cmd/actionlint
 
       - name: Run actionlint
         run: |
