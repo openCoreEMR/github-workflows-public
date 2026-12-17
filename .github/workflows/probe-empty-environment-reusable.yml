@@ -1,0 +1,22 @@
+# Temporary probe (removed in the next commit): the same `environment` input
+# and job line as release-please-reusable.yml, with no release-please in it.
+name: probe empty environment (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        default: ''
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - name: Report
+        env:
+          ENVIRONMENT_INPUT: ${{ inputs.environment }}
+        run: printf 'ran; environment input is "%s"\n' "$ENVIRONMENT_INPUT"
