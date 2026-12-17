@@ -200,6 +200,19 @@ class EnvironmentNeedsExpectedApp(unittest.TestCase):
         self.assertEqual(got[:2], (0, "t"))
 
 
+class IsolationClaim(unittest.TestCase):
+    """A main-only environment keeps the key from branch workflows, not
+    from workflows on the default branch, which can name it."""
+
+    def test_the_docs_claim_no_more_than_the_environment_gives(self) -> None:
+        readme = (WORKFLOW.parents[2] / "README.md").read_text()
+        for text in (readme, WORKFLOW.read_text()):
+            flat = " ".join(text.replace("#", " ").split())
+            self.assertNotIn("out of every other workflow", flat)
+            self.assertNotIn("out of reach of its repo's other workflows", flat)
+            self.assertIn("as protected as the default branch", flat)
+
+
 class ExpectedApp(unittest.TestCase):
     """A misspelled environment, or one without the client id, mints a token
     for the shared App; naming the App the caller expects catches both."""

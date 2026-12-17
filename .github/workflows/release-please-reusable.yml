@@ -38,8 +38,10 @@
 # the default GITHUB_TOKEN, which still works but means release PRs do not
 # trigger pull_request workflows (GitHub anti-recursion).
 #
-# A caller can keep the App key out of every other workflow in its repo by
-# holding it as an environment secret: create an environment that admits only
+# A caller can keep the App key from its repo's branch workflows by holding
+# it as an environment secret (any workflow on the default branch can still
+# name the environment, so the key is as protected as the default branch and
+# its review rules): create an environment that admits only
 # the default branch, store RELEASE_PLEASE_PRIVATE_KEY (and, for an App of the
 # repo's own, the variable RELEASE_PLEASE_CLIENT_ID) in it, and pass its name
 # as the `environment` input. A caller job that `uses:` a reusable workflow
