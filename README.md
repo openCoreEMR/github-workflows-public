@@ -94,6 +94,7 @@ Inputs:
 | `runs-on`              | string | `ubuntu-latest`                  | Runner label                             |
 | `checkout-fetch-depth` | number | `0`                              | `fetch-depth` for `actions/checkout`     |
 | `environment`          | string | `''`                             | GitHub environment to run the job in; empty runs it in none. Named, the job requires an App token |
+| `expected-app-slug`    | string | `''`                             | Slug of the App whose token the job must mint; empty checks nothing |
 
 Secrets:
 
@@ -105,22 +106,29 @@ Secrets:
 
 Callers in the `openCoreEMR` org should use `secrets: inherit`. The reusable workflow reads the org variable `RELEASE_PLEASE_CLIENT_ID` (auto-inherited) and the org secret `RELEASE_PLEASE_PRIVATE_KEY` (forwarded by `inherit`), mints a short-lived App installation token, and uses it for checkout and release-please. PRs opened by the App identity trigger downstream `pull_request` workflows; PRs opened by the default `GITHUB_TOKEN` do not (GitHub anti-recursion).
 
-A caller that wants the App key out of reach of its repo's other workflows can hold `RELEASE_PLEASE_PRIVATE_KEY` as an environment secret instead. Create an environment whose deployment branches admit only the default branch, store the key there, and pass the environment's name:
+A caller that wants the App key out of reach of its repo's other workflows can hold `RELEASE_PLEASE_PRIVATE_KEY` as an environment secret instead, and, for a release App of the repository's own, the App's client ID as the environment variable `RELEASE_PLEASE_CLIENT_ID`. Create an environment whose deployment branches admit only the default branch, store them there, pass the environment's name, and pass the secret **by name** (not `inherit`):
 
 ```yaml
 jobs:
   release-please:
-    uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<tag>
+    uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<sha> # <version>
     permissions:
       contents: write
       pull-requests: write
     with:
       environment: release-please
+      expected-app-slug: <the App's slug>
+    secrets:
+      RELEASE_PLEASE_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
 ```
 
-A job that `uses:` a reusable workflow cannot declare `environment:` itself, which is why the reusable job takes it as an input. With an environment named, GitHub gives the job that environment's secrets and variables, ahead of the organization's and any secret the caller passes, so the environment can also hold a different App's `RELEASE_PLEASE_CLIENT_ID` variable for a repository with a release App of its own. If no App token is minted, the job fails and names what is missing; it does not fall back to `token` or `GITHUB_TOKEN`, since a release PR opened as `github-actions` runs no checks and a tag ruleset that admits only the App refuses its tag. Callers that pass no `environment` run exactly as before, fallbacks included.
+A job that `uses:` a reusable workflow cannot declare `environment:` itself, which is why the reusable job takes it as an input. The caller must still pass the secret: one it does not pass reaches the job empty, with no error ([GitHub docs](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)). Passed by name, it resolves to the environment's value ahead of the organization's secret of the same name, and the environment's `RELEASE_PLEASE_CLIENT_ID` comes ahead of the org variable. Secrets passed as `app-client-id` / `app-private-key` still override both.
 
-The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
+With an environment named, the job fails and names what is missing if no App token is minted; it does not fall back to `token` or `GITHUB_TOKEN`, since a release PR opened as `github-actions` runs no checks and a tag ruleset that admits only the App refuses its tag. With `expected-app-slug`, it also fails when the token is another App's, such as the organization's shared App through a misspelled environment or a missing client ID. Callers that pass neither run exactly as before, fallbacks included.
+
+The job holds the App key, so every action it runs is pinned to a full commit SHA, and only the mint step reads the key; pin this workflow by SHA too.
+
+The pinned action ref (`openCoreEMR/release-please-action` at the commit of `v5.0.0-oce.9`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
 
 ### `base-image-digests.yml`
 

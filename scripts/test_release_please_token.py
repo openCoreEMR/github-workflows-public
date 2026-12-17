@@ -53,10 +53,12 @@ def resolve(**env: str) -> tuple[int, str, str]:
             "PATH": os.environ["PATH"],
             "GITHUB_OUTPUT": str(out),
             "APP_CLIENT_ID": "",
-            "APP_PRIVATE_KEY": "",
+            "HAS_APP_PRIVATE_KEY": "false",
             "PASSED_TOKEN": "",
             "APP_TOKEN": "",
+            "APP_SLUG": "",
             "ENVIRONMENT_NAME": "",
+            "EXPECTED_APP_SLUG": "",
         }
         done = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", run_script()],
@@ -69,6 +71,59 @@ def resolve(**env: str) -> tuple[int, str, str]:
         return done.returncode, (tokens[-1] if tokens else ""), done.stdout
 
 
+def job_env() -> str:
+    """The release-please job's own `env:` block."""
+    found = re.search(r"(?m)^    env:\n((?:^      .*\n)+)", WORKFLOW.read_text())
+    if not found:
+        raise AssertionError("no job-level env")
+    return found.group(1)
+
+
+class Pinning(unittest.TestCase):
+    """The job holds the App key, so nothing it runs may move under it."""
+
+    def test_every_action_is_pinned_to_a_full_sha(self) -> None:
+        uses = re.findall(r"(?m)^\s+uses: (\S+)(.*)$", WORKFLOW.read_text())
+        self.assertEqual(len(uses), 3)
+        for ref, comment in uses:
+            self.assertRegex(ref, r"@[0-9a-f]{40}$")
+            self.assertRegex(comment, r"^ # v\d")
+
+
+class KeyCustody(unittest.TestCase):
+    """Only the mint step reads the private key."""
+
+    def test_the_key_is_not_in_job_env(self) -> None:
+        env = job_env()
+        self.assertNotRegex(env, r"(?m)^      APP_PRIVATE_KEY:")
+        self.assertIn(
+            "      HAS_APP_PRIVATE_KEY: ${{ (secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY) != '' }}\n",
+            env,
+        )
+        self.assertIn(
+            "      APP_CLIENT_ID: ${{ secrets.app-client-id || vars.RELEASE_PLEASE_CLIENT_ID }}\n", env
+        )
+        self.assertNotIn("PASSED_TOKEN", env)
+
+    def test_only_the_mint_step_reads_the_key(self) -> None:
+        code = "".join(line for line in WORKFLOW.read_text().splitlines(True) if not line.lstrip().startswith("#"))
+        # The hoisted yes/no and the mint step's input; nothing else.
+        self.assertEqual(code.count("secrets.RELEASE_PLEASE_PRIVATE_KEY"), 2)
+        self.assertEqual(code.count("secrets.app-private-key"), 2)
+        mint = step("Mint App token")
+        self.assertIn(
+            "        if: ${{ env.APP_CLIENT_ID != '' && env.HAS_APP_PRIVATE_KEY == 'true' }}\n", mint
+        )
+        self.assertIn(
+            "          private-key: ${{ secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY }}\n",
+            mint,
+        )
+
+    def test_the_passed_token_reaches_only_the_resolve_step(self) -> None:
+        self.assertEqual(WORKFLOW.read_text().count("secrets.token"), 1)
+        self.assertIn("          PASSED_TOKEN: ${{ secrets.token }}\n", step("Resolve effective token"))
+
+
 class EnvironmentWiring(unittest.TestCase):
     def test_the_job_runs_in_the_environment_input(self) -> None:
         text = WORKFLOW.read_text()
@@ -76,9 +131,14 @@ class EnvironmentWiring(unittest.TestCase):
         self.assertRegex(text, r"(?m)^    environment: \$\{\{ inputs\.environment \}\}$")
 
     def test_the_resolve_step_reads_the_environment_name(self) -> None:
+        resolve_step = step("Resolve effective token")
+        self.assertRegex(resolve_step, r"(?m)^          ENVIRONMENT_NAME: \$\{\{ inputs\.environment \}\}$")
+        self.assertRegex(resolve_step, r"(?m)^          EXPECTED_APP_SLUG: \$\{\{ inputs\.expected-app-slug \}\}$")
+        self.assertRegex(resolve_step, r"(?m)^          APP_SLUG: \$\{\{ steps\.app-token\.outputs\.app-slug \}\}$")
+
+    def test_the_expected_app_slug_input_defaults_to_empty(self) -> None:
         self.assertRegex(
-            step("Resolve effective token"),
-            r"(?m)^          ENVIRONMENT_NAME: \$\{\{ inputs\.environment \}\}$",
+            WORKFLOW.read_text(), r"(?m)^      expected-app-slug:\n(?:.*\n)*?        type: string\n        default: ''$"
         )
 
 
@@ -97,6 +157,8 @@ class WithAnEnvironment(unittest.TestCase):
             stdout,
         )
         self.assertIn('Environment "release"', stdout)
+        # An environment secret the caller does not pass reaches the job empty.
+        self.assertIn("the caller passes RELEASE_PLEASE_PRIVATE_KEY by name", stdout)
 
     def test_a_client_id_without_a_key_fails_and_names_the_key(self) -> None:
         code, token, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.x")
@@ -112,6 +174,36 @@ class WithAnEnvironment(unittest.TestCase):
     def test_no_secret_value_is_printed(self) -> None:
         _, _, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.secretish")
         self.assertNotIn("Iv1.secretish", stdout)
+
+
+class ExpectedApp(unittest.TestCase):
+    """A misspelled environment, or one without the client id, mints a token
+    for the shared App; naming the App the caller expects catches both."""
+
+    def test_the_expected_app_passes(self) -> None:
+        got = resolve(
+            ENVIRONMENT_NAME="release", APP_TOKEN="t", APP_SLUG="own-release", EXPECTED_APP_SLUG="own-release"
+        )
+        self.assertEqual(got[:2], (0, "t"))
+
+    def test_another_app_fails_and_names_both(self) -> None:
+        code, token, stdout = resolve(
+            ENVIRONMENT_NAME="release", APP_TOKEN="t", APP_SLUG="shared-release", EXPECTED_APP_SLUG="own-release"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(token, "")
+        self.assertIn('the GitHub App "own-release", but minted one of "shared-release".', stdout)
+
+    def test_no_token_fails_when_an_app_is_expected(self) -> None:
+        code, token, stdout = resolve(PASSED_TOKEN="passed", EXPECTED_APP_SLUG="own-release")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(token, "")
+        self.assertIn('the GitHub App "own-release", but minted none.', stdout)
+
+    def test_the_token_is_not_written_before_the_check(self) -> None:
+        code, token, _ = resolve(APP_TOKEN="t", APP_SLUG="shared-release", EXPECTED_APP_SLUG="own-release")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(token, "")
 
 
 class WithoutAnEnvironment(unittest.TestCase):
