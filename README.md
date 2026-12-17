@@ -93,7 +93,7 @@ Inputs:
 | `manifest-file`        | string | `.release-please-manifest.json`  | Path to the release-please manifest      |
 | `runs-on`              | string | `ubuntu-latest`                  | Runner label                             |
 | `checkout-fetch-depth` | number | `0`                              | `fetch-depth` for `actions/checkout`     |
-| `environment`          | string | `''`                             | GitHub environment to run the job in; empty runs it in none |
+| `environment`          | string | `''`                             | GitHub environment to run the job in; empty runs it in none. Named, the job requires an App token |
 
 Secrets:
 
@@ -118,7 +118,7 @@ jobs:
       environment: release-please
 ```
 
-A job that `uses:` a reusable workflow cannot declare `environment:` itself, which is why the reusable job takes it as an input. With an environment named, GitHub gives the job that environment's secret rather than a secret the caller passes. If no key reaches the job, it falls back to `GITHUB_TOKEN` without failing, so after the switch check that the next release PR is still opened by the App. Callers that pass no `environment` run exactly as before.
+A job that `uses:` a reusable workflow cannot declare `environment:` itself, which is why the reusable job takes it as an input. With an environment named, GitHub gives the job that environment's secrets and variables, ahead of the organization's and any secret the caller passes, so the environment can also hold a different App's `RELEASE_PLEASE_CLIENT_ID` variable for a repository with a release App of its own. If no App token is minted, the job fails and names what is missing; it does not fall back to `token` or `GITHUB_TOKEN`, since a release PR opened as `github-actions` runs no checks and a tag ruleset that admits only the App refuses its tag. Callers that pass no `environment` run exactly as before, fallbacks included.
 
 The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
 

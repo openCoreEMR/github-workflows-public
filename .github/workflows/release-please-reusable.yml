@@ -42,8 +42,11 @@
 # the default branch, store RELEASE_PLEASE_PRIVATE_KEY in it, and pass its
 # name as the `environment` input. A caller job that `uses:` a reusable
 # workflow cannot take `environment:` itself, so this job declares it. With an
-# environment named, GitHub gives this job the environment's secret, not one
-# the caller passes. Callers that pass no `environment` run as before.
+# environment named, GitHub gives this job the environment's secrets and
+# variables ahead of the organization's and the caller's, so it can also hold
+# another App's RELEASE_PLEASE_CLIENT_ID; and the job fails, rather than fall
+# back to a token or GITHUB_TOKEN, when no App token is minted. Callers that
+# pass no `environment` run as before.
 name: Release Please (reusable)
 
 on:
@@ -185,14 +188,26 @@ jobs:
           client-id: ${{ env.APP_CLIENT_ID }}
           private-key: ${{ env.APP_PRIVATE_KEY }}
 
+      # A caller that names an environment keeps the App key there, so a key
+      # that did not reach the job is a setup mistake. Falling back to
+      # GITHUB_TOKEN would hide it until a release PR's checks never run or
+      # a tag ruleset refuses the tag, so the job fails here instead.
+      # Callers that name no environment keep the fallbacks below.
       - name: Resolve effective token
         id: resolve-token
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
         run: |
           if [[ -n "${APP_TOKEN}" ]]; then
             echo "::add-mask::${APP_TOKEN}"
             printf 'token=%s\n' "${APP_TOKEN}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${ENVIRONMENT_NAME}" ]]; then
+            missing=""
+            [[ -n "${APP_CLIENT_ID}" ]] || missing="the variable RELEASE_PLEASE_CLIENT_ID"
+            [[ -n "${APP_PRIVATE_KEY}" ]] || missing="${missing:+${missing} and }the secret RELEASE_PLEASE_PRIVATE_KEY"
+            echo "::error::Environment \"${ENVIRONMENT_NAME}\" gave this job no GitHub App token (missing: ${missing:-nothing}). With an environment named, the job does not fall back to another token: set the App's RELEASE_PLEASE_CLIENT_ID variable and RELEASE_PLEASE_PRIVATE_KEY secret in that environment."
+            exit 1
           elif [[ -n "${PASSED_TOKEN}" ]]; then
             echo "::add-mask::${PASSED_TOKEN}"
             printf 'token=%s\n' "${PASSED_TOKEN}" >> "$GITHUB_OUTPUT"
