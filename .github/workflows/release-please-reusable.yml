@@ -36,6 +36,14 @@
 # Without App credentials reachable by either path, the workflow falls back to
 # the default GITHUB_TOKEN, which still works but means release PRs do not
 # trigger pull_request workflows (GitHub anti-recursion).
+#
+# A caller can keep the App key out of every other workflow in its repo by
+# holding it as an environment secret: create an environment that admits only
+# the default branch, store RELEASE_PLEASE_PRIVATE_KEY in it, and pass its
+# name as the `environment` input. A caller job that `uses:` a reusable
+# workflow cannot take `environment:` itself, so this job declares it. With an
+# environment named, GitHub gives this job the environment's secret, not one
+# the caller passes. Callers that pass no `environment` run as before.
 name: Release Please (reusable)
 
 on:
@@ -57,6 +65,14 @@ on:
         description: fetch-depth for actions/checkout
         type: number
         default: 0
+      environment:
+        description: |
+          GitHub environment to run the release-please job in, so it reads
+          that environment's secrets (e.g. an environment-scoped
+          RELEASE_PLEASE_PRIVATE_KEY) and its deployment branch rules apply.
+          Empty (the default) runs the job in no environment, as before.
+        type: string
+        default: ''
     secrets:
       token:
         description: |
@@ -113,6 +129,8 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ${{ inputs.runs-on }}
+    # Empty unless the caller names one; an empty name means no environment.
+    environment: ${{ inputs.environment }}
     permissions:
       contents: write
       pull-requests: write

@@ -93,6 +93,7 @@ Inputs:
 | `manifest-file`        | string | `.release-please-manifest.json`  | Path to the release-please manifest      |
 | `runs-on`              | string | `ubuntu-latest`                  | Runner label                             |
 | `checkout-fetch-depth` | number | `0`                              | `fetch-depth` for `actions/checkout`     |
+| `environment`          | string | `''`                             | GitHub environment to run the job in; empty runs it in none |
 
 Secrets:
 
@@ -103,6 +104,21 @@ Secrets:
 | `app-private-key` | no       | GitHub App private key (PEM). Overrides the org-level `RELEASE_PLEASE_PRIVATE_KEY` secret. Paired with `app-client-id`. |
 
 Callers in the `openCoreEMR` org should use `secrets: inherit`. The reusable workflow reads the org variable `RELEASE_PLEASE_CLIENT_ID` (auto-inherited) and the org secret `RELEASE_PLEASE_PRIVATE_KEY` (forwarded by `inherit`), mints a short-lived App installation token, and uses it for checkout and release-please. PRs opened by the App identity trigger downstream `pull_request` workflows; PRs opened by the default `GITHUB_TOKEN` do not (GitHub anti-recursion).
+
+A caller that wants the App key out of reach of its repo's other workflows can hold `RELEASE_PLEASE_PRIVATE_KEY` as an environment secret instead. Create an environment whose deployment branches admit only the default branch, store the key there, and pass the environment's name:
+
+```yaml
+jobs:
+  release-please:
+    uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<tag>
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      environment: release-please
+```
+
+A job that `uses:` a reusable workflow cannot declare `environment:` itself, which is why the reusable job takes it as an input. With an environment named, GitHub gives the job that environment's secret rather than a secret the caller passes. If no key reaches the job, it falls back to `GITHUB_TOKEN` without failing, so after the switch check that the next release PR is still opened by the App. Callers that pass no `environment` run exactly as before.
 
 The pinned action ref (`openCoreEMR/release-please-action@v5.0.0-oce.4`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
 
