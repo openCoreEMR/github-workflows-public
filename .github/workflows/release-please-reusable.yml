@@ -18,7 +18,7 @@
 #   permissions: {}
 #   jobs:
 #     release-please:
-#       uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<tag>
+#       uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<sha> # <version>
 #       permissions:
 #         contents: write
 #         pull-requests: write
@@ -31,11 +31,41 @@
 # identity and triggers downstream pull_request workflows.
 #
 # Callers that prefer explicit wiring can still pass app-client-id /
-# app-private-key as secrets — those override the org-level fallbacks.
+# app-private-key as secrets — those override every RELEASE_PLEASE_* value,
+# the environment's included.
 #
 # Without App credentials reachable by either path, the workflow falls back to
 # the default GITHUB_TOKEN, which still works but means release PRs do not
 # trigger pull_request workflows (GitHub anti-recursion).
+#
+# A caller can keep the App key from its repo's branch workflows by holding
+# it as an environment secret (any workflow on the default branch can still
+# name the environment, so the key is as protected as the default branch and
+# its review rules): create an environment that admits only
+# the default branch, store RELEASE_PLEASE_PRIVATE_KEY (and, for an App of the
+# repo's own, the variable RELEASE_PLEASE_CLIENT_ID) in it, and pass its name
+# as the `environment` input. A caller job that `uses:` a reusable workflow
+# cannot take `environment:` itself, so this job declares it. The caller must
+# still pass the secret; by name is recommended (`inherit` works, but hands
+# over every secret the caller can read):
+#
+#     with:
+#       environment: release-please
+#       expected-app-slug: <the App's slug>
+#     secrets:
+#       RELEASE_PLEASE_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+#
+# A secret the caller does not pass reaches this job empty, with no error.
+# Passed by name, it resolves to the environment's value ahead of the
+# organization's, and the environment's variable ahead of the org variable.
+# With an environment named, the job fails rather than fall back to a token or
+# GITHUB_TOKEN when no App token is minted; with `expected-app-slug`, it also
+# fails when the token is another App's, such as the org's shared one through
+# a misspelled environment; with `environment` named, `expected-app-slug` is
+# required. Callers that pass neither run as before.
+#
+# This job holds the key, so every action it runs is pinned to a full SHA,
+# and only the mint step reads the key.
 name: Release Please (reusable)
 
 on:
@@ -57,6 +87,24 @@ on:
         description: fetch-depth for actions/checkout
         type: number
         default: 0
+      environment:
+        description: |
+          GitHub environment to run the release-please job in, so its
+          deployment branch rules apply and it reads that environment's
+          variables, and the secrets the caller passes by name (e.g. an
+          environment-scoped RELEASE_PLEASE_PRIVATE_KEY). Named, the job
+          fails unless it mints an App token. Empty (the default) runs the
+          job in no environment, as before.
+        type: string
+        default: ''
+      expected-app-slug:
+        description: |
+          Slug of the GitHub App whose token the job must mint, e.g. a
+          repository's own release App. When set, the job fails if it mints
+          no token or another App's. Required when `environment` is named.
+          Empty (the default) checks nothing.
+        type: string
+        default: ''
     secrets:
       token:
         description: |
@@ -75,9 +123,11 @@ on:
         required: false
       RELEASE_PLEASE_PRIVATE_KEY:
         description: |
-          Org-level fallback for app-private-key, automatically provided when
-          the caller uses `secrets: inherit`. Declared here so actionlint
-          accepts the reference; callers should not pass it explicitly.
+          Fallback for app-private-key. Callers pass it by name under
+          `secrets:` (recommended: it hands over this one secret) or with
+          `secrets: inherit`. With `environment` named, it resolves to that
+          environment's secret; one the caller does not pass reaches this
+          job empty.
         required: false
     outputs:
       releases_created:
@@ -113,6 +163,8 @@ jobs:
   release-please:
     name: Release Please
     runs-on: ${{ inputs.runs-on }}
+    # Empty unless the caller names one; an empty name means no environment.
+    environment: ${{ inputs.environment }}
     permissions:
       contents: write
       pull-requests: write
@@ -132,17 +184,18 @@ jobs:
     # the repo can start until it ends. The slowest caller's job takes just
     # under five minutes.
     timeout-minutes: 30
-    # Hoist credentials to job env so step-level `if:` can read them — GitHub
-    # allows the `env` context in step `if:` only when env is defined at the
-    # workflow or job level, and the `secrets` context isn't allowed in `if:`
-    # at all. Each credential prefers an explicit caller-passed secret, then
-    # falls back to the org-level value forwarded by `secrets: inherit` (and
-    # the auto-inherited org variable for the client ID). When both resolve to
-    # empty the mint step skips and resolve-token picks the next option.
+    # Hoist what step-level `if:` needs to job env — GitHub allows the `env`
+    # context in step `if:` only when env is defined at the workflow or job
+    # level, and the `secrets` context isn't allowed in `if:` at all. The key
+    # itself stays out of job env, where every step could read it: only
+    # whether there is one is hoisted, and the mint step reads the key. Each
+    # credential prefers an explicit caller-passed secret, then the
+    # RELEASE_PLEASE_* value (the environment's, when one is named, ahead of
+    # the organization's). When either is empty the mint step skips and
+    # resolve-token picks the next option.
     env:
       APP_CLIENT_ID: ${{ secrets.app-client-id || vars.RELEASE_PLEASE_CLIENT_ID }}
-      APP_PRIVATE_KEY: ${{ secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY }}
-      PASSED_TOKEN: ${{ secrets.token }}
+      HAS_APP_PRIVATE_KEY: ${{ (secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY) != '' }}
     outputs:
       releases_created: ${{ steps.release.outputs.releases_created }}
       release_created: ${{ steps.release.outputs.release_created }}
@@ -161,17 +214,44 @@ jobs:
       # token in the same job and reaching the release-please action intact.
       - name: Mint App token
         id: app-token
-        if: ${{ env.APP_CLIENT_ID != '' && env.APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@v3
+        if: ${{ env.APP_CLIENT_ID != '' && env.HAS_APP_PRIVATE_KEY == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ env.APP_CLIENT_ID }}
-          private-key: ${{ env.APP_PRIVATE_KEY }}
+          private-key: ${{ secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY }}
 
+      # A caller that names an environment keeps the App key there, so a key
+      # that did not reach the job is a setup mistake. Falling back to
+      # GITHUB_TOKEN would hide it until a release PR's checks never run or
+      # a tag ruleset refuses the tag, so the job fails here instead, and
+      # also when the token is not the App the caller expects. Callers that
+      # name neither keep the fallbacks below.
       - name: Resolve effective token
         id: resolve-token
         env:
           APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          PASSED_TOKEN: ${{ secrets.token }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          EXPECTED_APP_SLUG: ${{ inputs.expected-app-slug }}
         run: |
+          if [[ -n "${ENVIRONMENT_NAME}" && -z "${EXPECTED_APP_SLUG}" ]]; then
+            echo "::error::Environment \"${ENVIRONMENT_NAME}\" is named, but expected-app-slug is not. Name the App this job must mint a token for: without it, a misspelled environment or a missing RELEASE_PLEASE_CLIENT_ID variable mints another App's token."
+            exit 1
+          fi
+          if [[ -n "${ENVIRONMENT_NAME}" && -z "${APP_TOKEN}" ]]; then
+            missing=""
+            [[ -n "${APP_CLIENT_ID}" ]] || missing="the variable RELEASE_PLEASE_CLIENT_ID"
+            [[ "${HAS_APP_PRIVATE_KEY}" == "true" ]] || missing="${missing:+${missing} and }the secret RELEASE_PLEASE_PRIVATE_KEY"
+            echo "::error::Environment \"${ENVIRONMENT_NAME}\" gave this job no GitHub App token (missing: ${missing:-nothing}). With an environment named, the job does not fall back to another token: set the App's RELEASE_PLEASE_CLIENT_ID variable and RELEASE_PLEASE_PRIVATE_KEY secret in that environment, and check that the caller passes RELEASE_PLEASE_PRIVATE_KEY (by name, or with inherit): an environment secret the caller does not pass reaches this job empty."
+            exit 1
+          fi
+          if [[ -n "${EXPECTED_APP_SLUG}" && "${APP_SLUG}" != "${EXPECTED_APP_SLUG}" ]]; then
+            minted="none"
+            [[ -z "${APP_SLUG}" ]] || minted="one of \"${APP_SLUG}\""
+            echo "::error::This job must mint a token of the GitHub App \"${EXPECTED_APP_SLUG}\", but minted ${minted}. Check the environment name and its RELEASE_PLEASE_CLIENT_ID variable."
+            exit 1
+          fi
           if [[ -n "${APP_TOKEN}" ]]; then
             echo "::add-mask::${APP_TOKEN}"
             printf 'token=%s\n' "${APP_TOKEN}" >> "$GITHUB_OUTPUT"
@@ -183,14 +263,14 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ inputs.checkout-fetch-depth }}
           token: ${{ steps.resolve-token.outputs.token }}
 
       - name: Run Release Please
         id: release
-        uses: openCoreEMR/release-please-action@v5.0.0-oce.9
+        uses: openCoreEMR/release-please-action@6933379582c18386817f898033611769dfc282dc # v5.0.0-oce.9
         with:
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
