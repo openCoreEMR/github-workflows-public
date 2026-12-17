@@ -44,7 +44,8 @@
 # repo's own, the variable RELEASE_PLEASE_CLIENT_ID) in it, and pass its name
 # as the `environment` input. A caller job that `uses:` a reusable workflow
 # cannot take `environment:` itself, so this job declares it. The caller must
-# still pass the secret, by name, not `inherit`:
+# still pass the secret; by name is recommended (`inherit` works, but hands
+# over every secret the caller can read):
 #
 #     with:
 #       environment: release-please
@@ -58,7 +59,8 @@
 # With an environment named, the job fails rather than fall back to a token or
 # GITHUB_TOKEN when no App token is minted; with `expected-app-slug`, it also
 # fails when the token is another App's, such as the org's shared one through
-# a misspelled environment. Callers that pass neither run as before.
+# a misspelled environment; with `environment` named, `expected-app-slug` is
+# required. Callers that pass neither run as before.
 #
 # This job holds the key, so every action it runs is pinned to a full SHA,
 # and only the mint step reads the key.
@@ -97,7 +99,8 @@ on:
         description: |
           Slug of the GitHub App whose token the job must mint, e.g. a
           repository's own release App. When set, the job fails if it mints
-          no token or another App's. Empty (the default) checks nothing.
+          no token or another App's. Required when `environment` is named.
+          Empty (the default) checks nothing.
         type: string
         default: ''
     secrets:
@@ -118,9 +121,11 @@ on:
         required: false
       RELEASE_PLEASE_PRIVATE_KEY:
         description: |
-          Org-level fallback for app-private-key, automatically provided when
-          the caller uses `secrets: inherit`. Declared here so actionlint
-          accepts the reference; callers should not pass it explicitly.
+          Fallback for app-private-key. Callers pass it by name under
+          `secrets:` (recommended: it hands over this one secret) or with
+          `secrets: inherit`. With `environment` named, it resolves to that
+          environment's secret; one the caller does not pass reaches this
+          job empty.
         required: false
     outputs:
       releases_created:
@@ -228,6 +233,17 @@ jobs:
           ENVIRONMENT_NAME: ${{ inputs.environment }}
           EXPECTED_APP_SLUG: ${{ inputs.expected-app-slug }}
         run: |
+          if [[ -n "${ENVIRONMENT_NAME}" && -z "${EXPECTED_APP_SLUG}" ]]; then
+            echo "::error::Environment \"${ENVIRONMENT_NAME}\" is named, but expected-app-slug is not. Name the App this job must mint a token for: without it, a misspelled environment or a missing RELEASE_PLEASE_CLIENT_ID variable mints another App's token."
+            exit 1
+          fi
+          if [[ -n "${ENVIRONMENT_NAME}" && -z "${APP_TOKEN}" ]]; then
+            missing=""
+            [[ -n "${APP_CLIENT_ID}" ]] || missing="the variable RELEASE_PLEASE_CLIENT_ID"
+            [[ "${HAS_APP_PRIVATE_KEY}" == "true" ]] || missing="${missing:+${missing} and }the secret RELEASE_PLEASE_PRIVATE_KEY"
+            echo "::error::Environment \"${ENVIRONMENT_NAME}\" gave this job no GitHub App token (missing: ${missing:-nothing}). With an environment named, the job does not fall back to another token: set the App's RELEASE_PLEASE_CLIENT_ID variable and RELEASE_PLEASE_PRIVATE_KEY secret in that environment, and check that the caller passes RELEASE_PLEASE_PRIVATE_KEY (by name, or with inherit): an environment secret the caller does not pass reaches this job empty."
+            exit 1
+          fi
           if [[ -n "${EXPECTED_APP_SLUG}" && "${APP_SLUG}" != "${EXPECTED_APP_SLUG}" ]]; then
             minted="none"
             [[ -z "${APP_SLUG}" ]] || minted="one of \"${APP_SLUG}\""
@@ -237,12 +253,6 @@ jobs:
           if [[ -n "${APP_TOKEN}" ]]; then
             echo "::add-mask::${APP_TOKEN}"
             printf 'token=%s\n' "${APP_TOKEN}" >> "$GITHUB_OUTPUT"
-          elif [[ -n "${ENVIRONMENT_NAME}" ]]; then
-            missing=""
-            [[ -n "${APP_CLIENT_ID}" ]] || missing="the variable RELEASE_PLEASE_CLIENT_ID"
-            [[ "${HAS_APP_PRIVATE_KEY}" == "true" ]] || missing="${missing:+${missing} and }the secret RELEASE_PLEASE_PRIVATE_KEY"
-            echo "::error::Environment \"${ENVIRONMENT_NAME}\" gave this job no GitHub App token (missing: ${missing:-nothing}). With an environment named, the job does not fall back to another token: set the App's RELEASE_PLEASE_CLIENT_ID variable and RELEASE_PLEASE_PRIVATE_KEY secret in that environment, and check that the caller passes RELEASE_PLEASE_PRIVATE_KEY by name under secrets (an environment secret the caller does not pass reaches this job empty)."
-            exit 1
           elif [[ -n "${PASSED_TOKEN}" ]]; then
             echo "::add-mask::${PASSED_TOKEN}"
             printf 'token=%s\n' "${PASSED_TOKEN}" >> "$GITHUB_OUTPUT"

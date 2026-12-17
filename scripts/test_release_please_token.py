@@ -136,6 +136,13 @@ class EnvironmentWiring(unittest.TestCase):
         self.assertRegex(resolve_step, r"(?m)^          EXPECTED_APP_SLUG: \$\{\{ inputs\.expected-app-slug \}\}$")
         self.assertRegex(resolve_step, r"(?m)^          APP_SLUG: \$\{\{ steps\.app-token\.outputs\.app-slug \}\}$")
 
+    def test_the_inherited_key_secret_is_described_as_passed(self) -> None:
+        block = re.search(r"(?ms)^      RELEASE_PLEASE_PRIVATE_KEY:\n.*?required: false$", WORKFLOW.read_text())
+        self.assertIsNotNone(block)
+        assert block is not None
+        self.assertNotIn("should not pass it", block.group(0))
+        self.assertIn("by name", block.group(0))
+
     def test_the_expected_app_slug_input_defaults_to_empty(self) -> None:
         self.assertRegex(
             WORKFLOW.read_text(), r"(?m)^      expected-app-slug:\n(?:.*\n)*?        type: string\n        default: ''$"
@@ -144,11 +151,11 @@ class EnvironmentWiring(unittest.TestCase):
 
 class WithAnEnvironment(unittest.TestCase):
     def test_an_app_token_is_used(self) -> None:
-        code, token, _ = resolve(ENVIRONMENT_NAME="release", APP_TOKEN="app-token")
+        code, token, _ = resolve(ENVIRONMENT_NAME="release", APP_TOKEN="app-token", APP_SLUG="own", EXPECTED_APP_SLUG="own")
         self.assertEqual((code, token), (0, "app-token"))
 
     def test_no_key_fails_instead_of_falling_back(self) -> None:
-        code, token, stdout = resolve(ENVIRONMENT_NAME="release")
+        code, token, stdout = resolve(ENVIRONMENT_NAME="release", EXPECTED_APP_SLUG="own")
         self.assertNotEqual(code, 0)
         self.assertEqual(token, "")
         self.assertIn("::error", stdout)
@@ -157,23 +164,40 @@ class WithAnEnvironment(unittest.TestCase):
             stdout,
         )
         self.assertIn('Environment "release"', stdout)
+        self.assertEqual(stdout.count("::error"), 1)
         # An environment secret the caller does not pass reaches the job empty.
-        self.assertIn("the caller passes RELEASE_PLEASE_PRIVATE_KEY by name", stdout)
+        self.assertIn("the caller passes RELEASE_PLEASE_PRIVATE_KEY (by name, or with inherit)", stdout)
 
     def test_a_client_id_without_a_key_fails_and_names_the_key(self) -> None:
-        code, token, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.x")
+        code, token, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.x", EXPECTED_APP_SLUG="own")
         self.assertNotEqual(code, 0)
         self.assertEqual(token, "")
         self.assertIn("(missing: the secret RELEASE_PLEASE_PRIVATE_KEY)", stdout)
 
     def test_a_passed_token_does_not_stand_in_for_the_app(self) -> None:
-        code, token, _ = resolve(ENVIRONMENT_NAME="release", PASSED_TOKEN="passed")
+        code, token, stdout = resolve(ENVIRONMENT_NAME="release", PASSED_TOKEN="passed", EXPECTED_APP_SLUG="own")
         self.assertNotEqual(code, 0)
         self.assertEqual(token, "")
+        self.assertIn('Environment "release" gave this job no GitHub App token', stdout)
 
     def test_no_secret_value_is_printed(self) -> None:
-        _, _, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.secretish")
+        _, _, stdout = resolve(ENVIRONMENT_NAME="release", APP_CLIENT_ID="Iv1.secretish", EXPECTED_APP_SLUG="own")
         self.assertNotIn("Iv1.secretish", stdout)
+
+
+class EnvironmentNeedsExpectedApp(unittest.TestCase):
+    """With an environment named and no App expected, a misspelled
+    environment or a missing client id would mint the org's shared App."""
+
+    def test_an_environment_without_an_expected_app_fails(self) -> None:
+        code, token, stdout = resolve(ENVIRONMENT_NAME="release", APP_TOKEN="t", APP_SLUG="shared-release")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(token, "")
+        self.assertIn('Environment "release" is named, but expected-app-slug is not.', stdout)
+
+    def test_an_expected_app_alone_is_allowed(self) -> None:
+        got = resolve(APP_TOKEN="t", APP_SLUG="own-release", EXPECTED_APP_SLUG="own-release")
+        self.assertEqual(got[:2], (0, "t"))
 
 
 class ExpectedApp(unittest.TestCase):
