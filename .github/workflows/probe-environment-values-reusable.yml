@@ -1,0 +1,48 @@
+# Temporary probe (removed in the next commit): the job-level expressions of
+# release-please-reusable.yml, run in the environment the caller names. It
+# prints each value's length and whether its sha256 is the probe
+# environment's dummy value, never a value.
+name: probe environment values (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        default: ''
+      var-sha256:
+        type: string
+        required: true
+      secret-sha256:
+        type: string
+        required: true
+    secrets:
+      app-client-id:
+        required: false
+      app-private-key:
+        required: false
+      RELEASE_PLEASE_PRIVATE_KEY:
+        required: false
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    env:
+      APP_CLIENT_ID: ${{ secrets.app-client-id || vars.RELEASE_PLEASE_CLIENT_ID }}
+      HAS_APP_PRIVATE_KEY: ${{ (secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY) != '' }}
+    steps:
+      - name: Report
+        env:
+          KEY: ${{ secrets.app-private-key || secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+          VAR_SHA: ${{ inputs.var-sha256 }}
+          SECRET_SHA: ${{ inputs.secret-sha256 }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+        run: |
+          is() { [[ -n "$1" && "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)" == "$2" ]] && echo yes || echo no; }
+          printf 'environment="%s"\n' "$ENVIRONMENT_NAME"
+          printf 'client-id: length %s, is the environment dummy: %s\n' "${#APP_CLIENT_ID}" "$(is "$APP_CLIENT_ID" "$VAR_SHA")"
+          printf 'key: non-empty %s, is the environment dummy: %s, HAS_APP_PRIVATE_KEY=%s\n' \
+            "$([[ -n "$KEY" ]] && echo yes || echo no)" "$(is "$KEY" "$SECRET_SHA")" "$HAS_APP_PRIVATE_KEY"
