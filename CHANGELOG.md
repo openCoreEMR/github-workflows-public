@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.9.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.8.0...1.9.0) (2026-12-17)
+
+
+### Features
+
+* **release-please:** fail, not fall back, when a named environment gives no App token ([d46c30a](https://github.com/openCoreEMR/github-workflows-public/commit/d46c30a0670eb6d261e2006e67782e0bf87cda07))
+* **release-please:** run the job in an environment the caller names ([714277c](https://github.com/openCoreEMR/github-workflows-public/commit/714277c96fdbe2aa142d22e26490c6166460dbc1))
+
+
+### Bug Fixes
+
+* **release-please:** pass the environment secret by name, pin by SHA, check the App ([89dc0d8](https://github.com/openCoreEMR/github-workflows-public/commit/89dc0d857677bae47c656c95f10f81d9fced8ca3))
+* **release-please:** require the expected App with an environment, describe the key as passed ([63f26e6](https://github.com/openCoreEMR/github-workflows-public/commit/63f26e6ea74347cd567af54290472b2e7f0bbc0e))
+
+
+### Documentation
+
+* **release-please:** say a main-only environment protects the key as main does ([313a922](https://github.com/openCoreEMR/github-workflows-public/commit/313a922b0af19c7451eef2cb206305c1864dfb8f))
+
 ## [1.8.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.7.0...1.8.0) (2026-12-16)
 
 
