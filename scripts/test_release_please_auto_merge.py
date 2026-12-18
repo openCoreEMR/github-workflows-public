@@ -113,7 +113,7 @@ class ReleasesPass(unittest.TestCase):
         two = '{".":"1.0.0", "a":"2.0.0"}\n'
         self.assertEqual(judged({MANIFEST: two}, {MANIFEST: two.replace("1.0.0", "1.1.0").replace("2.0.0", "2.1.0")}), [])
 
-    def test_a_first_release_adds_its_changelog(self) -> None:
+    def test_a_released_component_adds_its_first_changelog(self) -> None:
         self.assertEqual(judged({}, {"CHANGELOG.md": "# Changelog\n"}), [])
 
     def test_a_prerelease_version(self) -> None:
@@ -192,6 +192,17 @@ class AnythingElseIsRefused(unittest.TestCase):
         before = {MANIFEST: '{\n  ".": "1.0.0",\n  "charts/x": "2.0.0"\n}\n', "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.0.0\n"}
         after = {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0"), "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.1.0\n"}
         self.refused(before, after)
+
+    def test_a_components_first_release(self) -> None:
+        """An entry added to the manifest has no version to move from; a person merges that one."""
+        self.refused({}, {MANIFEST: '{".":"1.0.0"}', "CHANGELOG.md": "# Changelog\n"})
+        self.refused({MANIFEST: "{}"}, {MANIFEST: '{".":"1.0.0"}'})
+
+    def test_a_local_dependency_that_is_no_component(self) -> None:
+        """The root releases 1.0.0 to 1.1.0; a vendored editable package at 1.0.0 may not follow it."""
+        lock = '[[package]]\nname = "helper"\nversion = "1.0.0"\nsource = { editable = "vendor/helper" }\n'
+        self.refused(*bumped("uv.lock", lock))
+        self.refused(*bumped("uv.lock", lock.replace("vendor/helper", "./vendor/../vendor/helper")))
 
     def test_a_version_semver_does_not_allow(self) -> None:
         for invalid in ("1.1.0-..", "1.1.0-01", "01.1.0", "1.1.0+", "1.1\u0661.0", "1.\u0661.0"):
@@ -492,6 +503,14 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
 
     def test_a_pr_that_cannot_be_disarmed_fails_without_stopping_the_scan(self) -> None:
         passed, _ = self.run_job({**self.RELEASE, "run.sh": "x"}, fail="isInMergeQueue")
+        self.assertFalse(passed)
+        # Nor when the state lookup answers with no PR at all.
+        original = SCRIPT["armed"]
+        SCRIPT["armed"] = lambda *args: None["id"]
+        try:
+            passed, _ = self.run_job({**self.RELEASE, "run.sh": "x"})
+        finally:
+            SCRIPT["armed"] = original
         self.assertFalse(passed)
 
 

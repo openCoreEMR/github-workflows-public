@@ -276,10 +276,18 @@ jobs:
               return moved, reasons
 
 
-          def component(directory: str, components: Iterable[str]) -> str | None:
-              """The manifest key (a directory, or `.` for the root) that owns a directory: the deepest one."""
+          def component(name: str, directory: str, components: Iterable[str]) -> str | None:
+              """The manifest key (a directory, or `.` for the root) that owns a version file's move.
+
+              A file's own version belongs to the deepest component containing the
+              file, as a chart under the root release does. A uv.lock row names its
+              package's directory, which must itself be a component: a local
+              dependency outside every component is not the release's to move.
+              """
               if directory.startswith(".."):
                   return None
+              if name.rsplit("/", 1)[-1] == "uv.lock":
+                  return next((key for key in components if posixpath.normpath(key) == directory), None)
               owners = [key for key in components if key == "." or f"{directory}/".startswith(key.rstrip("/") + "/")]
               return max(owners, key=lambda key: -1 if key == "." else len(key), default=None)
 
@@ -317,7 +325,7 @@ jobs:
                   components = {}
               for name, own_moves in moved.items():
                   for directory, was, now in own_moves:
-                      part = component(directory, components)
+                      part = component(name, directory, components)
                       if part is None or released.get(posixpath.normpath(part)) != (was, now):
                           reasons.append(f"{name} moves {was} to {now}, which the manifest does not do for {part!r}")
               return reasons
@@ -489,7 +497,7 @@ jobs:
                   # Whatever went wrong, a deeply nested document included: not judged is not approved.
                   except Exception as error:  # noqa: BLE001
                       return refuse(repo, number, app_token, [f"could not be judged: {type(error).__name__}: {error}"])
-              except (subprocess.CalledProcessError, SystemExit) as error:
+              except (Exception, SystemExit) as error:  # noqa: BLE001 - a PR that cannot be disarmed must not stop the scan
                   print(f"::error::#{number} could not be disarmed ({error}); take it out of the queue by hand")
                   return False
 
