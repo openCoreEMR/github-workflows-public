@@ -11,12 +11,14 @@
 # The bot approves only what release-please writes. A writer can push to the
 # release branch, or open a PR from a branch of that name, so before
 # approving, the job checks the PR is the App's own (read from the API, not
-# from git's author lines) and that its diff changes nothing but CHANGELOG.md
-# files and version lines. Anything else fails the job and disarms the merge.
+# from git's author lines) and that its head's diff changes nothing but
+# CHANGELOG.md files and the version lines the manifest moves. Anything else
+# fails the job and disarms the merge.
 #
 # A branch with a merge queue gets the PR queued once its checks pass. Without
-# one, a PR that can merge now is merged now; one waiting on required checks
-# gets auto-merge, which the repository must allow.
+# one, it merges with a merge commit, which the repository must allow: a PR
+# that can merge now is merged now; one waiting on required checks gets
+# auto-merge, which the repository must allow too.
 #
 # Run it after the release-please job, and after any job that pushes to the
 # release branch (a CHANGELOG formatter), so it approves the final head:
@@ -115,7 +117,10 @@ jobs:
           VERSION_FILES = frozenset({"package.json", "pyproject.toml", "uv.lock", "Chart.yaml"})
           VERSION_LINE_RE = re.compile(rf'^\s*"?(?:version|appVersion)"?\s*[:=]\s*"?{SEMVER}"?,?\s*$')
           # .release-please-manifest.json, one entry per line or all on one
-          MANIFEST_LINE_RE = re.compile(rf'^\s*{{?(?:\s*"[^"]+"\s*:\s*"{SEMVER}"\s*,?)+\s*}}?\s*$')
+          MANIFEST_ENTRY = rf'"[^"]+"\s*:\s*"{SEMVER}"'
+          MANIFEST_LINE_RE = re.compile(rf'^\s*{{?\s*{MANIFEST_ENTRY}(?:\s*,\s*{MANIFEST_ENTRY})*\s*,?\s*}}?\s*$')
+          SEMVER_RE = re.compile(SEMVER)
+          MANIFEST = ".release-please-manifest.json"
           RELEASE_BRANCH_PREFIX = "release-please--branches--"
           SETTLE_POLLS = 6
           SETTLE_SECONDS = 5
@@ -130,19 +135,28 @@ jobs:
           )
 
 
-          def changed_lines(patch: str) -> list[str]:
-              """The added and removed lines of a unified diff, without their +/- mark."""
-              return [line[1:] for line in patch.splitlines() if line[:1] in ("+", "-")]
+          def versions(patch: str, mark: str) -> frozenset[str]:
+              """The versions on a patch's removed (`-`) or added (`+`) lines."""
+              return frozenset(
+                  found for line in patch.splitlines() if line[:1] == mark for found in SEMVER_RE.findall(line)
+              )
 
 
           def refusals(files: Sequence[Mapping[str, object]], changed: int) -> list[str]:
               """Why this diff is not one release-please wrote; empty when it is.
 
               `changed` is GitHub's count of changed files: a listing short of it
-              hides files the check never read.
+              hides files the check never read. A version file may move a version
+              only from one the manifest removes to one it adds, so a dependency's
+              pin cannot pass as the release's own version.
               """
               if changed >= FILES_LISTED_MAX or len(files) != changed:
                   return [f"GitHub listed {len(files)} of {changed} changed files, so the diff was not read whole"]
+              manifest = next((entry for entry in files if entry.get("filename") == MANIFEST), None)
+              manifest_patch = manifest.get("patch") if manifest else None
+              if not isinstance(manifest_patch, str):
+                  return [f"{MANIFEST} is not changed, so this is no release"]
+              released = {"-": versions(manifest_patch, "-"), "+": versions(manifest_patch, "+")}
               reasons = []
               for entry in files:
                   name = str(entry.get("filename", ""))
@@ -155,17 +169,22 @@ jobs:
                   if status != "modified":
                       reasons.append(f"{name} is {status}; only CHANGELOG.md may be added")
                       continue
-                  if base not in VERSION_FILES and base != ".release-please-manifest.json":
+                  if base not in VERSION_FILES and name != MANIFEST:
                       reasons.append(f"{name} is not a file release-please versions")
                       continue
                   patch = entry.get("patch")
                   if not isinstance(patch, str):
                       reasons.append(f"{name} has no readable diff")
                       continue
-                  line_re = MANIFEST_LINE_RE if base == ".release-please-manifest.json" else VERSION_LINE_RE
-                  for line in changed_lines(patch):
-                      if not line_re.match(line):
-                          reasons.append(f"{name} changes a line that is not a version: {line.strip()[:80]!r}")
+                  line_re = MANIFEST_LINE_RE if name == MANIFEST else VERSION_LINE_RE
+                  for line in patch.splitlines():
+                      mark, text = line[:1], line[1:]
+                      if mark not in released:
+                          continue
+                      if not line_re.match(text):
+                          reasons.append(f"{name} changes a line that is not a version: {text.strip()[:80]!r}")
+                      elif SEMVER_RE.findall(text)[0] not in released[mark]:
+                          reasons.append(f"{name} moves a version the manifest does not: {text.strip()[:80]!r}")
               return reasons
 
 
