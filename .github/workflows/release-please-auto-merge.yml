@@ -118,13 +118,14 @@ jobs:
           from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
           SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
-          SEMVER_RE = re.compile(SEMVER)
+          SEMVER_RE = re.compile(SEMVER, re.ASCII)
           # SEMVER finds version-shaped text; a version field must also be a valid
           # one: no empty or zero-led identifier (semver.org's own pattern).
           STRICT_SEMVER_RE = re.compile(
               r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
               r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
-              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+              re.ASCII,  # \d is 0-9 only
           )
           MANIFEST = ".release-please-manifest.json"
           RELEASE_BRANCH_PREFIX = "release-please--branches--"
@@ -485,7 +486,8 @@ jobs:
               try:
                   try:
                       return handle(repo, base, pull, app_login, app_token, actions_token)
-                  except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
+                  # Whatever went wrong, a deeply nested document included: not judged is not approved.
+                  except Exception as error:  # noqa: BLE001
                       return refuse(repo, number, app_token, [f"could not be judged: {type(error).__name__}: {error}"])
               except (subprocess.CalledProcessError, SystemExit) as error:
                   print(f"::error::#{number} could not be disarmed ({error}); take it out of the queue by hand")

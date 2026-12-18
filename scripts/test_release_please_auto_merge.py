@@ -194,7 +194,7 @@ class AnythingElseIsRefused(unittest.TestCase):
         self.refused(before, after)
 
     def test_a_version_semver_does_not_allow(self) -> None:
-        for invalid in ("1.1.0-..", "1.1.0-01", "01.1.0", "1.1.0+"):
+        for invalid in ("1.1.0-..", "1.1.0-01", "01.1.0", "1.1.0+", "1.1\u0661.0", "1.\u0661.0"):
             with self.subTest(invalid=invalid):
                 before = {MANIFEST: '{".":"1.0.0"}', "package.json": '{\n  "version": "1.0.0"\n}\n'}
                 self.refused(before, {name: text.replace("1.0.0", invalid) for name, text in before.items()})
@@ -413,7 +413,7 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
         import base64
         import json
         import subprocess
-        old_files = {MANIFEST: '{".":"1.0.0"}', "CHANGELOG.md": "# Changelog"}
+        old_files = {MANIFEST: '{".":"1.0.0"}', "CHANGELOG.md": "# Changelog", "package.json": "[]"}
         calls: list[tuple[str, ...]] = []
         state = {"queued": queued}
 
@@ -451,7 +451,7 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
         finally:
             SCRIPT["gh"] = original
 
-    RELEASE = {MANIFEST: '{".":"1.1.0"}', "CHANGELOG.md": "# Changelog\n## 1.1.0"}
+    RELEASE = {MANIFEST: '{".":"1.1.0"}', "CHANGELOG.md": "# Changelog\n## 1.1.0", "package.json": "[]"}
 
     @staticmethod
     def approvals(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -493,6 +493,32 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
     def test_a_pr_that_cannot_be_disarmed_fails_without_stopping_the_scan(self) -> None:
         passed, _ = self.run_job({**self.RELEASE, "run.sh": "x"}, fail="isInMergeQueue")
         self.assertFalse(passed)
+
+
+    def test_a_document_too_deep_to_compare(self) -> None:
+        deep = "[" * 100_000 + "]" * 100_000
+        passed, calls = self.run_job({**self.RELEASE, "package.json": deep}, queued=True)
+        self.assertFalse(passed)
+        self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+
+    def test_the_scan_goes_on_after_a_pr_that_cannot_be_disarmed(self) -> None:
+        import json
+        judged_prs: list[int] = []
+        pulls = [{"number": n, "headRefName": "release-please--branches--main", "isCrossRepository": False} for n in (1, 2)]
+
+        def contained(repo: str, base: str, pull: dict[str, object], *rest: str) -> bool:
+            judged_prs.append(int(str(pull["number"])))
+            return pull["number"] != 1
+
+        originals = {name: SCRIPT[name] for name in ("gh", "contained", "app_identity", "os")}
+        SCRIPT.update(gh=lambda *args: json.dumps(pulls), contained=contained, app_identity=lambda env: ("app", "app/release"))
+        SCRIPT["os"] = type("os", (), {"environ": {"REPO": "o/r", "BASE_BRANCH": "main", "ACTIONS_TOKEN": "actions"}})
+        try:
+            with self.assertRaises(SystemExit):
+                SCRIPT["main"]()
+        finally:
+            SCRIPT.update(originals)
+        self.assertEqual(judged_prs, [1, 2])
 
 
 class MergeMethod(unittest.TestCase):
