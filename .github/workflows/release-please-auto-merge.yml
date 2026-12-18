@@ -119,7 +119,9 @@ jobs:
           SETTLE_POLLS = 6
           SETTLE_SECONDS = 5
           APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and version lines."
-          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest,latestReviews"
+          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest,latestReviews,changedFiles"
+          # GitHub lists at most this many files of a pull request, however it is paged.
+          FILES_LISTED_MAX = 3000
           STATE_QUERY = (
               "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
               "pullRequest(number:$n){isMergeQueueEnabled mergeStateStatus}}}"
@@ -131,8 +133,14 @@ jobs:
               return [line[1:] for line in patch.splitlines() if line[:1] in ("+", "-")]
 
 
-          def refusals(files: Sequence[Mapping[str, object]]) -> list[str]:
-              """Why this diff is not one release-please wrote; empty when it is."""
+          def refusals(files: Sequence[Mapping[str, object]], changed: int) -> list[str]:
+              """Why this diff is not one release-please wrote; empty when it is.
+
+              `changed` is GitHub's count of changed files: a listing short of it
+              hides files the check never read.
+              """
+              if changed >= FILES_LISTED_MAX or len(files) != changed:
+                  return [f"GitHub listed {len(files)} of {changed} changed files, so the diff was not read whole"]
               reasons = []
               for entry in files:
                   name = str(entry.get("filename", ""))
@@ -216,16 +224,24 @@ jobs:
               login = author.get("login") if isinstance(author, Mapping) else None
               if login != app_login:
                   return refuse(repo, pull, app_token, [f"on a release branch, but opened by {login}, not {app_login}"])
+              # Disarm first, so nothing merges a head pushed between this check
+              # and the approval; the merge below re-arms it for the checked head.
+              if pull.get("autoMergeRequest"):
+                  gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
               lines = gh(app_token, "api", "--paginate", f"repos/{repo}/pulls/{number}/files",
                          "--jq", ".[] | {filename, status, patch}")
-              reasons = refusals([json.loads(line) for line in lines.splitlines() if line])
+              reasons = refusals([json.loads(line) for line in lines.splitlines() if line], int(str(pull["changedFiles"])))
               if reasons:
-                  return refuse(repo, pull, app_token, [
+                  return refuse(repo, {**pull, "autoMergeRequest": None}, app_token, [
                       *(f"at {head}, {reason}" for reason in reasons),
                       "changes more than release-please writes, so a person must review it",
                   ])
               if not bot_approved(pull.get("latestReviews")):
-                  gh(actions_token, "pr", "review", str(number), "-R", repo, "--approve", "--body", APPROVAL_BODY)
+                  # Pinned to the checked head. A push after the check leaves
+                  # the PR unarmed (disarmed above), and the merge below names
+                  # the checked head, so it refuses the moved one.
+                  gh(actions_token, "api", "--method", "POST", f"repos/{repo}/pulls/{number}/reviews",
+                     "-f", "event=APPROVE", "-f", f"commit_id={head}", "-f", f"body={APPROVAL_BODY}")
               queued, state = merge_state(repo, number, app_token)
               args = merge_args(queued, state)
               if args is None:
