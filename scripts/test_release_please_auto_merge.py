@@ -103,6 +103,10 @@ class AnythingElseIsRefused(unittest.TestCase):
     def test_a_manifest_entry_that_is_not_a_version(self) -> None:
         self.assertTrue(checked([modified(".release-please-manifest.json", '+  ".": "main"')]))
 
+    def test_a_version_line_in_a_file_release_please_does_not_version(self) -> None:
+        self.assertTrue(checked([modified(".github/workflows/ci.yml", "-  version: 1.2.3", "+  version: 9.9.9")]))
+        self.assertTrue(checked([modified("compose.yaml", '-version = "1.0.0"', '+version = "1.0.1"')]))
+
     def test_any_other_file(self) -> None:
         self.assertTrue(checked([modified(".github/workflows/ci.yml", "+    run: echo")]))
         self.assertTrue(checked([modified("src/version.py", '+version = "1.0.0"; import os')]))
@@ -128,8 +132,8 @@ class AnIncompleteListingIsRefused(unittest.TestCase):
         self.assertTrue(refusals([CHANGELOG], 2))
 
     def test_a_listing_at_githubs_cap(self) -> None:
-        files = [{**CHANGELOG, "filename": f"p{i}/CHANGELOG.md"} for i in range(3000)]
-        self.assertTrue(refusals(files, 3000))
+        files = [{**CHANGELOG, "filename": f"p{i}/CHANGELOG.md"} for i in range(300)]
+        self.assertTrue(refusals(files, 300))
 
 
 class MergeMethod(unittest.TestCase):
@@ -150,14 +154,20 @@ class MergeMethod(unittest.TestCase):
 
 
 class ApprovalIsNotRepeated(unittest.TestCase):
-    def test_the_bot_approval_is_seen(self) -> None:
-        self.assertTrue(bot_approved([{"author": {"login": "github-actions"}, "state": "APPROVED"}]))
-        self.assertTrue(bot_approved([{"author": {"login": "app/github-actions"}, "state": "APPROVED"}]))
+    @staticmethod
+    def review(login: str, state: str = "APPROVED", oid: str = "h1") -> dict[str, object]:
+        return {"user": {"login": login}, "state": state, "commit_id": oid}
+
+    def test_the_bot_approval_of_this_head_is_seen(self) -> None:
+        self.assertTrue(bot_approved([self.review("github-actions[bot]")], "h1"))
 
     def test_other_reviews_do_not_count(self) -> None:
-        self.assertFalse(bot_approved([{"author": {"login": "kojiromike"}, "state": "APPROVED"}]))
-        self.assertFalse(bot_approved([{"author": {"login": "github-actions"}, "state": "COMMENTED"}]))
-        self.assertFalse(bot_approved(None))
+        self.assertFalse(bot_approved([self.review("someone")], "h1"))
+        self.assertFalse(bot_approved([self.review("x-github-actions[bot]")], "h1"))
+        self.assertFalse(bot_approved([self.review("github-actions")], "h1"))
+        self.assertFalse(bot_approved([self.review("github-actions[bot]", "COMMENTED")], "h1"))
+        self.assertFalse(bot_approved([self.review("github-actions[bot]", oid="h0")], "h1"))
+        self.assertFalse(bot_approved([], "h1"))
 
 
 class Wiring(unittest.TestCase):
@@ -184,7 +194,10 @@ class Wiring(unittest.TestCase):
     def test_an_armed_pr_is_disarmed_before_its_diff_is_checked(self) -> None:
         script = run_script()
         handle = script[script.index("def handle("):]
-        self.assertLess(handle.index('"--disable-auto"'), handle.index("/files"))
+        self.assertLess(handle.index('"--disable-auto"'), handle.index("/compare/"))
+
+    def test_the_diff_checked_is_the_pinned_heads(self) -> None:
+        self.assertIn('f"repos/{repo}/compare/{base}...{head}"', run_script())
 
 
 if __name__ == "__main__":
