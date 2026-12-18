@@ -110,12 +110,20 @@ jobs:
           import re
           import subprocess
           import time
+          import tomllib
           from collections.abc import Mapping, Sequence
 
           SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
-          # The files whose version lines release-please rewrites; any other file refuses.
-          VERSION_FILES = frozenset({"package.json", "pyproject.toml", "uv.lock", "Chart.yaml"})
-          VERSION_LINE_RE = re.compile(rf'^\s*"?(?:version|appVersion)"?\s*[:=]\s*"?{SEMVER}"?,?\s*$')
+          # The files whose own version release-please rewrites, and the one line
+          # shape it writes there: a top-level key, so a nested dependency's
+          # `version` never matches. A uv.lock dependency change also moves its
+          # hash lines, which match nothing; pyproject.toml is parsed besides.
+          VERSION_LINE_RES = {
+              "package.json": re.compile(rf'^  "version": "{SEMVER}",?$'),
+              "Chart.yaml": re.compile(rf'^(?:version|appVersion): "?{SEMVER}"?$'),
+              "uv.lock": re.compile(rf'^version = "{SEMVER}"$'),
+              "pyproject.toml": re.compile(rf'^version = "{SEMVER}"$'),
+          }
           # .release-please-manifest.json, one entry per line or all on one
           MANIFEST_ENTRY = rf'"[^"]+"\s*:\s*"{SEMVER}"'
           MANIFEST_LINE_RE = re.compile(rf'^\s*{{?\s*{MANIFEST_ENTRY}(?:\s*,\s*{MANIFEST_ENTRY})*\s*,?\s*}}?\s*$')
@@ -169,14 +177,14 @@ jobs:
                   if status != "modified":
                       reasons.append(f"{name} is {status}; only CHANGELOG.md may be added")
                       continue
-                  if base not in VERSION_FILES and name != MANIFEST:
+                  if base not in VERSION_LINE_RES and name != MANIFEST:
                       reasons.append(f"{name} is not a file release-please versions")
                       continue
                   patch = entry.get("patch")
                   if not isinstance(patch, str):
                       reasons.append(f"{name} has no readable diff")
                       continue
-                  line_re = MANIFEST_LINE_RE if name == MANIFEST else VERSION_LINE_RE
+                  line_re = MANIFEST_LINE_RE if name == MANIFEST else VERSION_LINE_RES[base]
                   for line in patch.splitlines():
                       mark, text = line[:1], line[1:]
                       if mark not in released:
@@ -186,6 +194,33 @@ jobs:
                       elif SEMVER_RE.findall(text)[0] not in released[mark]:
                           reasons.append(f"{name} moves a version the manifest does not: {text.strip()[:80]!r}")
               return reasons
+
+
+          def without_own_version(document: Mapping[str, object]) -> dict[str, object]:
+              """A parsed pyproject.toml less `project.version` and `tool.poetry.version`."""
+              stripped = {key: value for key, value in document.items() if key not in ("project", "tool")}
+              project = document.get("project")
+              if isinstance(project, Mapping):
+                  stripped["project"] = {key: value for key, value in project.items() if key != "version"}
+              tool = document.get("tool")
+              if isinstance(tool, Mapping):
+                  poetry = tool.get("poetry")
+                  stripped["tool"] = {**tool, **(
+                      {"poetry": {key: value for key, value in poetry.items() if key != "version"}}
+                      if isinstance(poetry, Mapping) else {}
+                  )}
+              return stripped
+
+
+          def pyproject_refusal(name: str, before: str, after: str) -> str | None:
+              """Why a pyproject.toml change is more than its own version; None when it is not."""
+              try:
+                  old, new = tomllib.loads(before), tomllib.loads(after)
+              except tomllib.TOMLDecodeError as error:
+                  return f"{name} does not parse: {error}"
+              if without_own_version(old) != without_own_version(new):
+                  return f"{name} changes more than the project's own version"
+              return None
 
 
           def merge_args(queued: bool, state: str) -> list[str] | None:
@@ -255,9 +290,16 @@ jobs:
               if pull.get("autoMergeRequest"):
                   gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
               # The diff of the head pinned above, not of whatever the PR's head is by now.
-              lines = gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}",
-                         "--jq", ".files[] | {filename, status, patch}")
-              reasons = refusals([json.loads(line) for line in lines.splitlines() if line], int(str(pull["changedFiles"])))
+              compare = json.loads(gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}"))
+              files = compare.get("files") or []
+              reasons = refusals(files, int(str(pull["changedFiles"])))
+              merge_base = str(compare["merge_base_commit"]["sha"])
+              for name in (str(entry["filename"]) for entry in files if str(entry["filename"]).endswith("pyproject.toml")):
+                  before, after = (gh(app_token, "api", "-H", "Accept: application/vnd.github.raw+json",
+                                      f"repos/{repo}/contents/{name}?ref={ref}") for ref in (merge_base, head))
+                  reason = pyproject_refusal(name, before, after)
+                  if reason:
+                      reasons.append(reason)
               if reasons:
                   return refuse(repo, {**pull, "autoMergeRequest": None}, app_token, [
                       *(f"at {head}, {reason}" for reason in reasons),
