@@ -193,6 +193,12 @@ class AnythingElseIsRefused(unittest.TestCase):
         after = {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0"), "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.1.0\n"}
         self.refused(before, after)
 
+    def test_a_version_semver_does_not_allow(self) -> None:
+        for invalid in ("1.1.0-..", "1.1.0-01", "01.1.0", "1.1.0+"):
+            with self.subTest(invalid=invalid):
+                before = {MANIFEST: '{".":"1.0.0"}', "package.json": '{\n  "version": "1.0.0"\n}\n'}
+                self.refused(before, {name: text.replace("1.0.0", invalid) for name, text in before.items()})
+
     def test_a_value_that_is_not_a_version(self) -> None:
         self.refused(*bumped("Chart.yaml", "version: 1.0.0\n", "1.0.0", "latest"))
         self.refused({MANIFEST: '{".":"1.0.0"}'}, {MANIFEST: '{".":"main"}'})
@@ -397,6 +403,98 @@ class ARefusedPrIsDisarmed(unittest.TestCase):
         self.assertEqual([line for line in out.getvalue().splitlines() if not line.startswith("::error::#7: ")], [])
 
 
+class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
+    """`handle` and `contained` against a faked GitHub: who is asked for what, and when nothing is."""
+
+    PULL = {"number": 7, "headRefOid": "h1", "author": {"login": "app/release"}, "autoMergeRequest": None}
+
+    def run_job(self, new_files: dict[str, str], *, live: tuple[str, str] = ("main", "h1"), fail: str = "",
+                truncated: bool = False, queued: bool = False) -> tuple[bool, list[tuple[str, ...]]]:
+        import base64
+        import json
+        import subprocess
+        old_files = {MANIFEST: '{".":"1.0.0"}', "CHANGELOG.md": "# Changelog"}
+        calls: list[tuple[str, ...]] = []
+        state = {"queued": queued}
+
+        def listing(files: dict[str, str]) -> str:
+            entries = [{"path": name, "mode": "100644", "type": "blob", "sha": text} for name, text in files.items()]
+            return json.dumps({"tree": entries, "truncated": truncated})
+
+        def gh(token: str, *args: str) -> str:
+            calls.append((token, *args))
+            line = " ".join(args)
+            if fail and fail in line:
+                raise subprocess.CalledProcessError(1, "gh")
+            if "/compare/" in line:
+                return "mb\n"
+            if "/git/trees/" in line:
+                return listing(old_files if line.endswith("/mb") else new_files)
+            if "/git/blobs/" in line:
+                return base64.b64encode(args[1].rsplit("/", 1)[1].encode()).decode()
+            if args[:2] == ("pr", "view"):
+                return json.dumps({"baseRefName": live[0], "headRefOid": live[1]})
+            if "dequeuePullRequest" in line:
+                state["queued"] = False
+            if "isInMergeQueue" in line:
+                pull = {"id": "PR_1", "isInMergeQueue": state["queued"], "autoMergeRequest": None}
+                return json.dumps({"data": {"repository": {"pullRequest": pull}}})
+            if "mergeStateStatus" in line:
+                return json.dumps({"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": False, "mergeStateStatus": "CLEAN"}}}})
+            return ""
+
+        original = SCRIPT["gh"]
+        SCRIPT["gh"] = gh
+        try:
+            with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
+                return SCRIPT["contained"]("o/r", "main", self.PULL, "app/release", "app", "actions"), calls
+        finally:
+            SCRIPT["gh"] = original
+
+    RELEASE = {MANIFEST: '{".":"1.1.0"}', "CHANGELOG.md": "# Changelog\n## 1.1.0"}
+
+    @staticmethod
+    def approvals(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        return [call for call in calls if "event=APPROVE" in call]
+
+    @staticmethod
+    def merges(calls: list[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        return [call for call in calls if call[1:3] == ("pr", "merge") and "--disable-auto" not in call]
+
+    def test_a_release_is_approved_by_actions_and_merged_by_the_app_at_the_checked_head(self) -> None:
+        passed, calls = self.run_job(self.RELEASE)
+        self.assertTrue(passed)
+        (approval,), (merge,) = self.approvals(calls), self.merges(calls)
+        self.assertEqual(approval[0], "actions")
+        self.assertIn("commit_id=h1", approval)
+        self.assertEqual(merge[0], "app")
+        self.assertEqual(merge[-2:], ("--match-head-commit", "h1"))
+
+    def test_a_refused_change_is_neither_approved_nor_merged(self) -> None:
+        passed, calls = self.run_job({**self.RELEASE, "run.sh": "x"})
+        self.assertFalse(passed)
+        self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+
+    def test_a_pr_retargeted_or_pushed_to_since_the_listing(self) -> None:
+        for live in (("other", "h1"), ("main", "h2")):
+            with self.subTest(live=live):
+                passed, calls = self.run_job(self.RELEASE, live=live)
+                self.assertFalse(passed)
+                self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+
+    def test_a_pr_the_job_cannot_read_is_taken_out_of_the_queue(self) -> None:
+        for broken in ({"fail": "/compare/"}, {"fail": "/git/trees/"}, {"truncated": True}):
+            with self.subTest(broken=broken):
+                passed, calls = self.run_job(self.RELEASE, queued=True, **broken)
+                self.assertFalse(passed)
+                self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+                self.assertTrue(any("dequeuePullRequest" in " ".join(call) for call in calls))
+
+    def test_a_pr_that_cannot_be_disarmed_fails_without_stopping_the_scan(self) -> None:
+        passed, _ = self.run_job({**self.RELEASE, "run.sh": "x"}, fail="isInMergeQueue")
+        self.assertFalse(passed)
+
+
 class MergeMethod(unittest.TestCase):
     def test_a_queue_takes_no_method(self) -> None:
         for state in ("CLEAN", "BLOCKED", "UNKNOWN"):
@@ -468,7 +566,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(script.count('"-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}"'), 2)
 
     def test_a_truncated_tree_stops_the_job(self) -> None:
-        self.assertRegex(run_script(), r'if listing\.get\("truncated"\):\n\s+raise SystemExit')
+        self.assertRegex(run_script(), r'if listing\.get\("truncated"\):\n\s+raise ValueError')
 
 
 if __name__ == "__main__":

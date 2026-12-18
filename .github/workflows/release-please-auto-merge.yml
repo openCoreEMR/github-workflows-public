@@ -119,6 +119,13 @@ jobs:
 
           SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
           SEMVER_RE = re.compile(SEMVER)
+          # SEMVER finds version-shaped text; a version field must also be a valid
+          # one: no empty or zero-led identifier (semver.org's own pattern).
+          STRICT_SEMVER_RE = re.compile(
+              r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+              r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+          )
           MANIFEST = ".release-please-manifest.json"
           RELEASE_BRANCH_PREFIX = "release-please--branches--"
           SETTLE_POLLS = 6
@@ -251,7 +258,7 @@ jobs:
                   directory = owner(path, new)
                   if directory is None:
                       reasons.append(f"{name} changes {where}, which is not its own version")
-                  elif not (isinstance(was, str) and isinstance(now, str) and SEMVER_RE.fullmatch(was) and SEMVER_RE.fullmatch(now)):
+                  elif not (isinstance(was, str) and isinstance(now, str) and STRICT_SEMVER_RE.fullmatch(was) and STRICT_SEMVER_RE.fullmatch(now)):
                       reasons.append(f"{name} sets {where} to something other than a version")
                   else:
                       moved.append((posixpath.normpath(posixpath.join(posixpath.dirname(name), directory)), was, now))
@@ -373,7 +380,10 @@ jobs:
               """Leave the PR neither queued nor set to auto-merge, or stop the job saying so.
 
               Reads the state now, not from the earlier listing: an earlier run may
-              have queued the PR since. `gh pr merge --disable-auto` does nothing
+              have queued the PR since. It disarms the PR whatever its head is by
+              now: a newer head is one no run has checked, and may be riding this
+              job's earlier approval, so a person arming it again is the cheaper
+              mistake. `gh pr merge --disable-auto` does nothing
               to a queued PR, so the queue entry is removed first. Auto-merge can
               queue the PR between the read and the act, so it reads and acts again.
               """
@@ -426,7 +436,7 @@ jobs:
               def tree(sha: str) -> Tree:
                   listing = json.loads(gh(app_token, "api", f"repos/{repo}/git/trees/{sha}"))
                   if listing.get("truncated"):
-                      raise SystemExit(f"::error::#{number}: GitHub truncated tree {sha}, so the change was not read whole")
+                      raise ValueError(f"GitHub truncated tree {sha}, so the change was not read whole")
                   return {str(entry["path"]): (str(entry["mode"]), str(entry["type"]), str(entry["sha"])) for entry in listing["tree"]}
 
               def read(sha: str) -> str:
@@ -438,6 +448,13 @@ jobs:
                   return refuse(repo, number, app_token, [
                       *(f"at {head}, {reason}" for reason in reasons),
                       "changes more than release-please writes, so a person must review it",
+                  ])
+              # The PR as it is now: the approval and the merge name a head, not a
+              # base, so a PR retargeted or pushed to since the listing stops here.
+              live = json.loads(gh(app_token, "pr", "view", str(number), "-R", repo, "--json", "baseRefName,headRefOid"))
+              if (live["baseRefName"], live["headRefOid"]) != (base, head):
+                  return refuse(repo, number, app_token, [
+                      f"was checked at {head} into {base}, and is now {live['headRefOid']} into {live['baseRefName']}",
                   ])
               rows = gh(app_token, "api", "--paginate", f"repos/{repo}/pulls/{number}/reviews",
                         "--jq", ".[] | {user: {login: .user.login}, state, commit_id}")
@@ -455,6 +472,24 @@ jobs:
               gh(app_token, "pr", "merge", str(number), "-R", repo, *args, "--match-head-commit", head)
               print(f"::notice::#{number} at {head} ({state}): gh pr merge {' '.join(args)}")
               return True
+
+
+          def contained(repo: str, base: str, pull: Mapping[str, object], app_login: str, app_token: str,
+                        actions_token: str) -> bool:
+              """`handle`, with a PR it could not judge disarmed like one it refused.
+
+              A failed request or an unreadable tree must not leave the PR queued
+              from an earlier run, nor stop the PRs after it from being judged.
+              """
+              number = int(str(pull["number"]))
+              try:
+                  try:
+                      return handle(repo, base, pull, app_login, app_token, actions_token)
+                  except (subprocess.CalledProcessError, ValueError, KeyError, TypeError) as error:
+                      return refuse(repo, number, app_token, [f"could not be judged: {type(error).__name__}: {error}"])
+              except (subprocess.CalledProcessError, SystemExit) as error:
+                  print(f"::error::#{number} could not be disarmed ({error}); take it out of the queue by hand")
+                  return False
 
 
           def app_identity(env: Mapping[str, str]) -> tuple[str, str]:
@@ -487,7 +522,7 @@ jobs:
               if not pulls:
                   print("::notice::No open release PR")
               results = [
-                  handle(repo, env["BASE_BRANCH"], pull, app_login, app_token, env["ACTIONS_TOKEN"]) for pull in pulls
+                  contained(repo, env["BASE_BRANCH"], pull, app_login, app_token, env["ACTIONS_TOKEN"]) for pull in pulls
               ]
               if not all(results):
                   raise SystemExit(1)
