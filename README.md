@@ -157,7 +157,7 @@ jobs:
     secrets: inherit
 ```
 
-It finds the release PR itself instead of reading release-please's outputs, so a run that left the PR unchanged still merges one an earlier run could not. It reads the manifest only at the default path, `.release-please-manifest.json` in the repository root, and refuses the release PR of a caller that sets `manifest-file` to another. A caller that keeps the App key in an environment passes `environment`, `expected-app-slug` and the secret by name, as for `release-please-reusable.yml`.
+It finds the release PR itself instead of reading release-please's outputs, so a run that left the PR unchanged still merges one an earlier run could not. A component's first release, which adds its entry to an empty manifest, has no earlier version to move from, so the job refuses it and a person merges that one. It reads the manifest only at the default path, `.release-please-manifest.json` in the repository root, and refuses the release PR of a caller that sets `manifest-file` to another. A caller that keeps the App key in an environment passes `environment`, `expected-app-slug` and the secret by name, as for `release-please-reusable.yml`.
 
 ### `base-image-digests.yml`
 

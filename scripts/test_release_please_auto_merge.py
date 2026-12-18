@@ -1,12 +1,13 @@
 """Tests for release-please-auto-merge.yml.
 
-Run with `python3 -m unittest discover -s scripts`. The tests take the
+Run with `python3 -m unittest discover -s scripts`, on Python 3.11 or newer
+(the script imports `tomllib`) with Mike Farah's yq v4 on PATH (the YAML
+tests run `yq -o=json`, as the job does). The tests take the
 "Approve and merge the release PR" step's `run:` script out of the workflow
 file and load it, so they test the script the job runs, not a copy.
 
 The job approves as github-actions[bot] whatever passes `refusals`, so most
-tests try to slip something other than a release past it. The YAML tests
-run yq, as the job does.
+tests try to slip something other than a release past it.
 """
 
 from __future__ import annotations
@@ -170,6 +171,23 @@ class AnythingElseIsRefused(unittest.TestCase):
         for stray in ("package.json", "apps/web-admin/package.json"):
             self.refused({**before, stray: '{\n  "version": "1.0.0"\n}\n'}, {**before, **release, stray: '{\n  "version": "1.1.0"\n}\n'})
 
+    WORKSPACE_LOCK = (
+        '[[package]]\nname = "root"\nversion = "1.0.0"\nsource = { virtual = "." }\n\n'
+        '[[package]]\nname = "api"\nversion = "2.0.0"\nsource = { editable = "packages/api" }\n\n'
+        '[[package]]\nname = "out"\nversion = "2.0.0"\nsource = { editable = "../out" }\n'
+    )
+
+    def test_a_workspace_lockfile_follows_each_members_component(self) -> None:
+        before = {MANIFEST: '{\n  ".": "1.0.0",\n  "packages/api": "2.0.0"\n}\n', "uv.lock": self.WORKSPACE_LOCK}
+        manifest = before[MANIFEST].replace("2.0.0", "2.1.0")
+        member = self.WORKSPACE_LOCK.replace("2.0.0", "2.1.0", 1)
+        self.assertEqual(judged(before, {MANIFEST: manifest, "uv.lock": member}), [])
+        # The root did not release, so its row may not move; nor a member's as the root does.
+        self.refused(before, {MANIFEST: manifest, "uv.lock": member.replace("1.0.0", "2.1.0")})
+        self.refused(before, {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0"), "uv.lock": member})
+        # A package outside the repository belongs to no component.
+        self.refused(before, {MANIFEST: manifest, "uv.lock": "2.1.0".join(self.WORKSPACE_LOCK.rsplit("2.0.0", 1))})
+
     def test_the_deepest_component_owns_a_file(self) -> None:
         before = {MANIFEST: '{\n  ".": "1.0.0",\n  "charts/x": "2.0.0"\n}\n', "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.0.0\n"}
         after = {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0"), "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.1.0\n"}
@@ -252,6 +270,8 @@ class TreesAreReadWhole(unittest.TestCase):
     TREES = {
         "old": {"a": blob("1"), "dir": blob("d-old", "040000", "tree"), "same": blob("s-tree", "040000", "tree"), "gone": blob("g")},
         "new": {"a": blob("2"), "dir": blob("d-new", "040000", "tree"), "same": blob("s-tree", "040000", "tree"), "sub": blob("m", "040000", "tree")},
+        "m": {"CHANGELOG.md": blob("c"), "more": blob("m2", "040000", "tree")},
+        "m2": {"x.sh": blob("x")},
         "d-old": {"deep": blob("x-old", "040000", "tree")},
         "d-new": {"deep": blob("x-new", "040000", "tree")},
         "x-old": {"f": blob("1"), "kept": blob("k")},
@@ -266,12 +286,25 @@ class TreesAreReadWhole(unittest.TestCase):
             return self.TREES[sha]
 
         changes = {name: (was, now) for name, was, now in tree_changes(tree, "old", "new")}
-        self.assertEqual(sorted(changes), ["a", "dir/deep/added", "dir/deep/f", "gone", "sub"])
+        self.assertEqual(sorted(changes), ["a", "dir/deep/added", "dir/deep/f", "gone", "sub/CHANGELOG.md", "sub/more/x.sh"])
         self.assertEqual(changes["gone"], (blob("g"), None))
-        self.assertEqual(changes["sub"], (None, blob("m", "040000", "tree")))
-        # An unchanged directory is never opened, and an added one is refused unopened.
+        self.assertEqual(changes["sub/more/x.sh"], (None, blob("x")))
+        # An unchanged directory is never opened.
         self.assertNotIn("s-tree", read)
         self.assertTrue(refusals(changes, str))
+
+    def test_a_first_changelog_in_a_new_directory(self) -> None:
+        """Judged as the file it is, with whatever else the new directory brings."""
+        move = {"old": {MANIFEST: blob('{".":"1.0.0"}')}, "new": {MANIFEST: blob('{".":"1.1.0"}'), "docs": blob("d", "040000", "tree")}}
+        alone = {**move, "d": {"releases": blob("r", "040000", "tree")}, "r": {"CHANGELOG.md": blob("# Changelog")}}
+        self.assertEqual(refusals({name: (was, now) for name, was, now in tree_changes(alone.__getitem__, "old", "new")}, str), [])
+        beside = {**alone, "r": {"CHANGELOG.md": blob("# Changelog"), "run.sh": blob("x")}}
+        self.assertTrue(refusals({name: (was, now) for name, was, now in tree_changes(beside.__getitem__, "old", "new")}, str))
+
+    def test_a_directory_replaced_by_a_file(self) -> None:
+        trees = {"old": {"CHANGELOG.md": blob("t", "040000", "tree")}, "new": {"CHANGELOG.md": blob("x")}, "t": {"a": blob("a")}}
+        changes = {name: (was, now) for name, was, now in tree_changes(trees.__getitem__, "old", "new")}
+        self.assertTrue(refusals({MANIFEST: (blob('{".":"1.0.0"}'), blob('{".":"1.1.0"}')), **changes}, str))
 
     def test_many_changed_files(self) -> None:
         old = {f"p{i}": blob("1", "040000", "tree") for i in range(400)}
@@ -328,6 +361,26 @@ class ARefusedPrIsDisarmed(unittest.TestCase):
     def test_auto_merge_that_queues_the_pr_meanwhile_is_dequeued(self) -> None:
         calls = self.refuse_with([(False, True), (True, False), (False, False)])
         self.assertTrue(any("dequeuePullRequest" in " ".join(call) for call in calls))
+
+    def test_a_failed_request_is_followed_by_a_fresh_read(self) -> None:
+        import subprocess
+        states = [(True, False), (False, False)]
+        calls: list[tuple[str, ...]] = []
+
+        def gh(token: str, *args: str) -> str:
+            calls.append(args)
+            if "isInMergeQueue" in args[3]:
+                queued, auto = states.pop(0)
+                return '{"data": {"repository": {"pullRequest": {"id": "PR_1", "isInMergeQueue": %s, "autoMergeRequest": null}}}}' % str(queued).lower()
+            raise subprocess.CalledProcessError(1, "gh")
+
+        original = SCRIPT["gh"]
+        SCRIPT["gh"] = gh
+        try:
+            SCRIPT["disarm"]("o/r", 7, "app")
+        finally:
+            SCRIPT["gh"] = original
+        self.assertEqual(states, [])
 
     def test_a_pr_that_stays_queued_stops_the_job(self) -> None:
         for stuck in ((True, False), (False, True)):
@@ -408,6 +461,11 @@ class Wiring(unittest.TestCase):
         script = run_script()
         self.assertIn('f"repos/{repo}/compare/{base}...{head}", "--jq", ".merge_base_commit.sha"', script)
         self.assertIn("tree_changes(tree, merge_base, head)", script)
+
+    def test_owner_and_repository_go_as_strings(self) -> None:
+        script = run_script()
+        self.assertNotRegex(script, r'"-F", f"[or]=')
+        self.assertEqual(script.count('"-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}"'), 2)
 
     def test_a_truncated_tree_stops_the_job(self) -> None:
         self.assertRegex(run_script(), r'if listing\.get\("truncated"\):\n\s+raise SystemExit')

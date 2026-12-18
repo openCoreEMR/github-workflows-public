@@ -110,6 +110,7 @@ jobs:
           import base64
           import json
           import os
+          import posixpath
           import re
           import subprocess
           import time
@@ -144,19 +145,21 @@ jobs:
           Path = tuple[object, ...]
 
 
-          def tree_changes(tree: Callable[[str], Tree], old: str, new: str, prefix: str = "") -> Iterator[tuple[str, Entry | None, Entry | None]]:
+          def tree_changes(tree: Callable[[str], Tree], old: str | None, new: str | None, prefix: str = "") -> Iterator[tuple[str, Entry | None, Entry | None]]:
               """Each path that differs between two git trees, with its entry on either side.
 
               Reads the trees themselves, one directory at a time, so nothing depends
-              on a diff listing that GitHub caps or abbreviates.
+              on a diff listing that GitHub caps or abbreviates. A directory on one
+              side only is walked to its files, so a first CHANGELOG.md in a new
+              directory is judged as the file it is.
               """
-              before, after = tree(old), tree(new)
+              before, after = tree(old) if old else {}, tree(new) if new else {}
               for name in sorted(before.keys() | after.keys()):
                   was, now = before.get(name), after.get(name)
                   if was == now:
                       continue
-                  if was and now and was[1] == now[1] == "tree":
-                      yield from tree_changes(tree, was[2], now[2], f"{prefix}{name}/")
+                  if (was is None or was[1] == "tree") and (now is None or now[1] == "tree"):
+                      yield from tree_changes(tree, was and was[2], now and now[2], f"{prefix}{name}/")
                   else:
                       yield f"{prefix}{name}", was, now
 
@@ -200,29 +203,36 @@ jobs:
               return json.loads(done.stdout)
 
 
-          def own_uv_lock_version(path: Path, document: object) -> bool:
-              """A uv.lock package's version, for a package built from this repository."""
+          def uv_lock_owner(path: Path, document: object) -> str | None:
+              """The directory of the package a uv.lock version belongs to, when this repository builds it."""
               if len(path) != 3 or path[0] != "package" or path[2] != "version":
-                  return False
+                  return None
               source = document["package"][path[1]].get("source")
-              return isinstance(source, dict) and bool(source.keys() & {"editable", "virtual"})
+              local = (source.get("editable") or source.get("virtual")) if isinstance(source, dict) else None
+              return local if isinstance(local, str) else None
+
+
+          def here(*own: Path) -> Callable[[Path, object], str | None]:
+              """An owner function for a file whose own version sits at one of these paths."""
+              return lambda path, _: "." if path in own else None
 
 
           # The files whose own version release-please rewrites: how to parse each,
-          # and which paths in the parsed document are its own version.
-          VERSION_FILES: Mapping[str, tuple[Callable[[str], object], Callable[[Path, object], bool]]] = {
-              MANIFEST: (json_document, lambda path, _: len(path) == 1),
-              "package.json": (json_document, lambda path, _: path == ("version",)),
-              "Chart.yaml": (yaml_document, lambda path, _: path in (("version",), ("appVersion",))),
-              "pyproject.toml": (tomllib.loads, lambda path, _: path in (("project", "version"), ("tool", "poetry", "version"))),
-              "uv.lock": (tomllib.loads, own_uv_lock_version),
+          # and whose version a path in the parsed document is: a directory
+          # relative to the file's, or None when it is not the file's own to move.
+          VERSION_FILES: Mapping[str, tuple[Callable[[str], object], Callable[[Path, object], str | None]]] = {
+              MANIFEST: (json_document, lambda path, _: str(path[0]) if len(path) == 1 else None),
+              "package.json": (json_document, here(("version",))),
+              "Chart.yaml": (yaml_document, here(("version",), ("appVersion",))),
+              "pyproject.toml": (tomllib.loads, here(("project", "version"), ("tool", "poetry", "version"))),
+              "uv.lock": (tomllib.loads, uv_lock_owner),
           }
 
 
-          def moves(name: str, before: str, after: str) -> tuple[list[tuple[Path, str, str]], list[str]]:
+          def moves(name: str, before: str, after: str) -> tuple[list[tuple[str, str, str]], list[str]]:
               """What a version file's change moves, and why it is not a release's.
 
-              Returns each (path, old, new) moved at the file's own version paths,
+              Returns each (owning directory, old, new) moved at the file's own version paths,
               and a reason for everything else the change does. Two checks, because
               each misses what the other sees. The parsed documents may differ only
               at the file's own version, so a dependency's `version` never passes for
@@ -230,7 +240,7 @@ jobs:
               same version numbers, one for one, so comments and layout the parser
               drops stay as they were.
               """
-              parse, own = VERSION_FILES[MANIFEST if name == MANIFEST else name.rsplit("/", 1)[-1]]
+              parse, owner = VERSION_FILES[MANIFEST if name == MANIFEST else name.rsplit("/", 1)[-1]]
               try:
                   old, new = parse(before), parse(after)
               except ValueError as error:
@@ -238,12 +248,13 @@ jobs:
               moved, reasons = [], []
               for path, was, now in differences(old, new):
                   where = ".".join(map(str, path))
-                  if not own(path, new):
+                  directory = owner(path, new)
+                  if directory is None:
                       reasons.append(f"{name} changes {where}, which is not its own version")
                   elif not (isinstance(was, str) and isinstance(now, str) and SEMVER_RE.fullmatch(was) and SEMVER_RE.fullmatch(now)):
                       reasons.append(f"{name} sets {where} to something other than a version")
                   else:
-                      moved.append((path, was, now))
+                      moved.append((posixpath.normpath(posixpath.join(posixpath.dirname(name), directory)), was, now))
               old_lines, new_lines = before.split("\n"), after.split("\n")
               if len(old_lines) != len(new_lines):
                   reasons.append(f"{name} adds or removes lines")
@@ -257,9 +268,11 @@ jobs:
               return moved, reasons
 
 
-          def component(name: str, components: Iterable[str]) -> str | None:
-              """The manifest key (a directory, or `.` for the root) that owns a path: the deepest one."""
-              owners = [key for key in components if key == "." or name.startswith(key.rstrip("/") + "/")]
+          def component(directory: str, components: Iterable[str]) -> str | None:
+              """The manifest key (a directory, or `.` for the root) that owns a directory: the deepest one."""
+              if directory.startswith(".."):
+                  return None
+              owners = [key for key in components if key == "." or f"{directory}/".startswith(key.rstrip("/") + "/")]
               return max(owners, key=lambda key: -1 if key == "." else len(key), default=None)
 
 
@@ -287,7 +300,7 @@ jobs:
                       except ValueError as error:
                           found = [f"{name} is not text: {error}"]
                       reasons.extend(found)
-              released = {str(path[0]): (was, now) for path, was, now in moved.pop(MANIFEST, ())}
+              released = {key: (was, now) for key, was, now in moved.pop(MANIFEST, ())}
               if not released:
                   reasons.append(f"{MANIFEST} moves no version, so this is no release")
               try:
@@ -295,9 +308,9 @@ jobs:
               except ValueError:
                   components = {}
               for name, own_moves in moved.items():
-                  part = component(name, components)
-                  for _, was, now in own_moves:
-                      if released.get(part) != (was, now):
+                  for directory, was, now in own_moves:
+                      part = component(directory, components)
+                      if part is None or released.get(posixpath.normpath(part)) != (was, now):
                           reasons.append(f"{name} moves {was} to {now}, which the manifest does not do for {part!r}")
               return reasons
 
@@ -337,7 +350,7 @@ jobs:
               queued, state = False, "UNKNOWN"
               for _ in range(SETTLE_POLLS):
                   out = gh(token, "api", "graphql", "-f", f"query={STATE_QUERY}",
-                           "-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={number}")
+                           "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}")
                   pull = json.loads(out)["data"]["repository"]["pullRequest"]
                   queued, state = bool(pull["isMergeQueueEnabled"]), str(pull["mergeStateStatus"])
                   # BLOCKED can be the approval not counted yet; wait it out.
@@ -351,7 +364,7 @@ jobs:
               """The PR's node id, whether it is in the merge queue, and whether auto-merge is on."""
               owner, name = repo.split("/")
               out = gh(token, "api", "graphql", "-f", f"query={ARMED_QUERY}",
-                       "-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={number}")
+                       "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}")
               pull = json.loads(out)["data"]["repository"]["pullRequest"]
               return str(pull["id"]), bool(pull["isInMergeQueue"]), bool(pull["autoMergeRequest"])
 
@@ -365,13 +378,17 @@ jobs:
               queue the PR between the read and the act, so it reads and acts again.
               """
               for _ in range(DISARM_ATTEMPTS):
-                  node, queued, auto = armed(repo, number, token)
-                  if not (queued or auto):
-                      return
-                  if queued:
-                      gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
-                  if auto:
-                      gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+                  try:
+                      node, queued, auto = armed(repo, number, token)
+                      if not (queued or auto):
+                          return
+                      if queued:
+                          gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
+                      if auto:
+                          gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+                  except subprocess.CalledProcessError as error:
+                      # Read again before acting again: the request may have worked.
+                      print(f"::warning::#{number}: gh exited {error.returncode} while disarming; reading its state again")
               if any(armed(repo, number, token)[1:]):
                   raise SystemExit(f"::error::#{number} is still queued or set to auto-merge; take it out by hand")
 
