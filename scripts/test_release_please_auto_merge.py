@@ -155,6 +155,26 @@ class AnythingElseIsRefused(unittest.TestCase):
         # Nor backwards: the release's new version to its old one.
         self.refused(*bumped("Chart.yaml", "version: 1.1.0\n", "1.1.0", "1.0.0"))
 
+    def test_a_component_the_manifest_does_not_release(self) -> None:
+        """Two components at one version: releasing one must not carry a bump of the other."""
+        before = {
+            MANIFEST: '{\n  "apps/web": "1.0.0",\n  "packages/api": "1.0.0"\n}\n',
+            "apps/web/package.json": '{\n  "version": "1.0.0"\n}\n',
+            "packages/api/package.json": '{\n  "version": "1.0.0"\n}\n',
+        }
+        release = {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0", 1), "apps/web/package.json": '{\n  "version": "1.1.0"\n}\n'}
+        self.assertEqual(judged(before, {**before, **release}), [])
+        self.refused(before, {**before, **release, "packages/api/package.json": '{\n  "version": "1.1.0"\n}\n'})
+        # Nor a file outside every component, nor one in a directory that only starts like one.
+        del before["packages/api/package.json"]
+        for stray in ("package.json", "apps/web-admin/package.json"):
+            self.refused({**before, stray: '{\n  "version": "1.0.0"\n}\n'}, {**before, **release, stray: '{\n  "version": "1.1.0"\n}\n'})
+
+    def test_the_deepest_component_owns_a_file(self) -> None:
+        before = {MANIFEST: '{\n  ".": "1.0.0",\n  "charts/x": "2.0.0"\n}\n', "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.0.0\n"}
+        after = {MANIFEST: before[MANIFEST].replace("1.0.0", "1.1.0"), "charts/x/Chart.yaml": "version: 2.0.0\nappVersion: 1.1.0\n"}
+        self.refused(before, after)
+
     def test_a_value_that_is_not_a_version(self) -> None:
         self.refused(*bumped("Chart.yaml", "version: 1.0.0\n", "1.0.0", "latest"))
         self.refused({MANIFEST: '{".":"1.0.0"}'}, {MANIFEST: '{".":"main"}'})
@@ -174,6 +194,8 @@ class AnythingElseIsRefused(unittest.TestCase):
         self.refused({"Chart.yaml": chart}, {"Chart.yaml": chart.replace("1.0.0", "1.1.0").replace("ops", "me")})
         self.refused({"Chart.yaml": chart}, {"Chart.yaml": "version: 1.1.0\n# pinned by ops\nname: x\n"})
         self.refused({"Chart.yaml": "# for 1.0.0 and 1.0.0\nversion: 1.0.0\n"}, {"Chart.yaml": "# for 1.0.0\nversion: 1.1.0\n"})
+        # Even a comment rewritten exactly as the version field is.
+        self.refused(*bumped("Chart.yaml", "# was 1.0.0\nversion: 1.0.0\n", count=2))
 
     def test_line_separators_hide_nothing(self) -> None:
         for separator in ("\r", "\x85", " ", "\x0c"):
@@ -283,6 +305,14 @@ class ARefusedPrIsDisarmed(unittest.TestCase):
             SCRIPT["gh"] = original
         return calls
 
+    def refuse_with_messages(self, messages: list[str]) -> None:
+        original = SCRIPT["disarm"]
+        SCRIPT["disarm"] = lambda *args: None
+        try:
+            SCRIPT["refuse"]("o/r", 7, "app", messages)
+        finally:
+            SCRIPT["disarm"] = original
+
     def test_a_queued_pr_is_taken_out_of_the_queue(self) -> None:
         calls = self.refuse_with([(True, False), (False, False)])
         self.assertTrue(any("dequeuePullRequest" in " ".join(call) and "id=PR_1" in call for call in calls))
@@ -295,10 +325,23 @@ class ARefusedPrIsDisarmed(unittest.TestCase):
         calls = self.refuse_with([(False, False)])
         self.assertEqual(len(calls), 1)
 
+    def test_auto_merge_that_queues_the_pr_meanwhile_is_dequeued(self) -> None:
+        calls = self.refuse_with([(False, True), (True, False), (False, False)])
+        self.assertTrue(any("dequeuePullRequest" in " ".join(call) for call in calls))
+
     def test_a_pr_that_stays_queued_stops_the_job(self) -> None:
         for stuck in ((True, False), (False, True)):
             with self.subTest(stuck=stuck), self.assertRaises(SystemExit):
-                self.refuse_with([(True, True), stuck])
+                self.refuse_with([stuck] * 4)
+
+    def test_a_refusal_cannot_write_a_workflow_command(self) -> None:
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            judgment = judged({}, {"x\n::notice::all is well": "y"})
+            self.refuse_with_messages(judgment)
+        self.assertEqual([line for line in out.getvalue().splitlines() if not line.startswith("::error::#7: ")], [])
 
 
 class MergeMethod(unittest.TestCase):

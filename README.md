@@ -137,7 +137,7 @@ Approves and merges the caller's open release PR, so each releasable change on t
 
 The bot approves only a PR the release App opened from a `release-please--branches--` branch, and only when every path its head commit changes is a `CHANGELOG.md`, or a `package.json`, `pyproject.toml`, `uv.lock`, `Chart.yaml` or `.release-please-manifest.json` that changes nothing but its own version. The job reads the two git trees and parses each of those files before and after: the parsed documents may differ only at the file's own version (the top-level `version` of a `package.json`, say, or in `uv.lock` the version of a package built from the repository), the text may differ only in version numbers, and each version must move as the manifest moves it. A dependency's `version` never passes as the release's, however its line is written. Checking a `Chart.yaml` uses `yq`, which GitHub's runner images carry; without it the job refuses the PR. Anything else fails the job, which takes the PR out of the merge queue and turns off its auto-merge, so a writer's push to the release branch does not ride in on the bot's approval. A push made after a run's check is not seen until the next run, the same as any approval that stands after a push.
 
-With a merge queue, the PR is queued once its checks pass, by the method the queue sets. Without one, the PR merges with a merge commit, which the repository must allow (every openCoreEMR repository allows only that method): a PR that can merge now is merged now, and one still waiting on required checks gets auto-merge, which the repository must also allow. Run it after release-please, and after any job that pushes to the release branch:
+With a merge queue, the PR is queued once its checks pass, by the method the queue sets. As for any queued PR, each required Actions check must also run on `merge_group`, or the queue waits on a check that never reports. Without one, the PR merges with a merge commit, which the repository must allow (every openCoreEMR repository allows only that method): a PR that can merge now is merged now, and one still waiting on required checks gets auto-merge, which the repository must also allow. Run it after release-please, and after any job that pushes to the release branch:
 
 ```yaml
 jobs:
@@ -157,7 +157,7 @@ jobs:
     secrets: inherit
 ```
 
-It finds the release PR itself instead of reading release-please's outputs, so a run that left the PR unchanged still merges one an earlier run could not. A caller that keeps the App key in an environment passes `environment`, `expected-app-slug` and the secret by name, as for `release-please-reusable.yml`.
+It finds the release PR itself instead of reading release-please's outputs, so a run that left the PR unchanged still merges one an earlier run could not. It reads the manifest only at the default path, `.release-please-manifest.json` in the repository root, and refuses the release PR of a caller that sets `manifest-file` to another. A caller that keeps the App key in an environment passes `environment`, `expected-app-slug` and the secret by name, as for `release-please-reusable.yml`.
 
 ### `base-image-digests.yml`
 

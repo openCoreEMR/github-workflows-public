@@ -114,7 +114,7 @@ jobs:
           import subprocess
           import time
           import tomllib
-          from collections.abc import Callable, Iterator, Mapping, Sequence
+          from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
           SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
           SEMVER_RE = re.compile(SEMVER)
@@ -122,6 +122,7 @@ jobs:
           RELEASE_BRANCH_PREFIX = "release-please--branches--"
           SETTLE_POLLS = 6
           SETTLE_SECONDS = 5
+          DISARM_ATTEMPTS = 3
           APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and the released versions."
           PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest"
           BOT_LOGIN = "github-actions[bot]"
@@ -218,15 +219,16 @@ jobs:
           }
 
 
-          def moves(name: str, before: str, after: str) -> tuple[list[tuple[str, str]], list[str]]:
+          def moves(name: str, before: str, after: str) -> tuple[list[tuple[Path, str, str]], list[str]]:
               """What a version file's change moves, and why it is not a release's.
 
-              Returns the (old, new) versions moved at the file's own version paths,
+              Returns each (path, old, new) moved at the file's own version paths,
               and a reason for everything else the change does. Two checks, because
               each misses what the other sees. The parsed documents may differ only
               at the file's own version, so a dependency's `version` never passes for
-              it however the line is written. And the text may differ only in version
-              numbers, so comments and layout the parser drops stay as they were.
+              it however the line is written. And the text may differ only in those
+              same version numbers, one for one, so comments and layout the parser
+              drops stay as they were.
               """
               parse, own = VERSION_FILES[MANIFEST if name == MANIFEST else name.rsplit("/", 1)[-1]]
               try:
@@ -241,15 +243,24 @@ jobs:
                   elif not (isinstance(was, str) and isinstance(now, str) and SEMVER_RE.fullmatch(was) and SEMVER_RE.fullmatch(now)):
                       reasons.append(f"{name} sets {where} to something other than a version")
                   else:
-                      moved.append((was, now))
+                      moved.append((path, was, now))
               old_lines, new_lines = before.split("\n"), after.split("\n")
               if len(old_lines) != len(new_lines):
                   reasons.append(f"{name} adds or removes lines")
+              rewritten = []
               for was, now in zip(old_lines, new_lines):
-                  pairs = list(zip(SEMVER_RE.findall(was), SEMVER_RE.findall(now)))
-                  if SEMVER_RE.split(was) != SEMVER_RE.split(now) or any(pair not in moved for pair in pairs if pair[0] != pair[1]):
-                      reasons.append(f"{name} changes text other than its own version: {now.strip()[:80]!r}")
+                  if SEMVER_RE.split(was) != SEMVER_RE.split(now):
+                      reasons.append(f"{name} changes text other than a version: {now.strip()[:80]!r}")
+                  rewritten += [pair for pair in zip(SEMVER_RE.findall(was), SEMVER_RE.findall(now)) if pair[0] != pair[1]]
+              if sorted(rewritten) != sorted((was, now) for _, was, now in moved):
+                  reasons.append(f"{name} rewrites a version in its text that is not its own version field")
               return moved, reasons
+
+
+          def component(name: str, components: Iterable[str]) -> str | None:
+              """The manifest key (a directory, or `.` for the root) that owns a path: the deepest one."""
+              owners = [key for key in components if key == "." or name.startswith(key.rstrip("/") + "/")]
+              return max(owners, key=lambda key: -1 if key == "." else len(key), default=None)
 
 
           def refusals(changes: Mapping[str, tuple[Entry | None, Entry | None]], read: Callable[[str], str]) -> list[str]:
@@ -257,8 +268,8 @@ jobs:
 
               `read` returns a blob's text by sha. A CHANGELOG.md may change freely or
               be added. Every other changed path must be a version file, changed only
-              at its own version, and only from a version the manifest moves to the
-              one it moves it to.
+              at its own version, and only as the manifest moves the version of the
+              component the file belongs to.
               """
               reasons, moved = [], {}
               for name, (was, now) in changes.items():
@@ -276,13 +287,18 @@ jobs:
                       except ValueError as error:
                           found = [f"{name} is not text: {error}"]
                       reasons.extend(found)
-              released = frozenset(moved.get(MANIFEST, ()))
+              released = {str(path[0]): (was, now) for path, was, now in moved.pop(MANIFEST, ())}
               if not released:
                   reasons.append(f"{MANIFEST} moves no version, so this is no release")
-              reasons.extend(
-                  f"{name} moves {was} to {now}, which the manifest does not"
-                  for name, pairs in moved.items() for was, now in pairs if (was, now) not in released
-              )
+              try:
+                  components = json_document(read(changes[MANIFEST][1][2])) if released else {}
+              except ValueError:
+                  components = {}
+              for name, own_moves in moved.items():
+                  part = component(name, components)
+                  for _, was, now in own_moves:
+                      if released.get(part) != (was, now):
+                          reasons.append(f"{name} moves {was} to {now}, which the manifest does not do for {part!r}")
               return reasons
 
 
@@ -345,21 +361,27 @@ jobs:
 
               Reads the state now, not from the earlier listing: an earlier run may
               have queued the PR since. `gh pr merge --disable-auto` does nothing
-              to a queued PR, so the queue entry is removed first.
+              to a queued PR, so the queue entry is removed first. Auto-merge can
+              queue the PR between the read and the act, so it reads and acts again.
               """
-              node, queued, auto = armed(repo, number, token)
-              if queued:
-                  gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
-              if auto:
-                  gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
-              if (queued or auto) and any(armed(repo, number, token)[1:]):
+              for _ in range(DISARM_ATTEMPTS):
+                  node, queued, auto = armed(repo, number, token)
+                  if not (queued or auto):
+                      return
+                  if queued:
+                      gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
+                  if auto:
+                      gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+              if any(armed(repo, number, token)[1:]):
                   raise SystemExit(f"::error::#{number} is still queued or set to auto-merge; take it out by hand")
 
 
           def refuse(repo: str, number: int, app_token: str, messages: Sequence[str]) -> bool:
               """Report why the PR must not merge, and make sure nothing merges it."""
               for message in messages:
-                  print(f"::error::#{number}: {message}")
+                  # A path is the writer's text; escaped, it cannot start a workflow command of its own.
+                  escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error::#{number}: {escaped}")
               disarm(repo, number, app_token)
               return False
 
