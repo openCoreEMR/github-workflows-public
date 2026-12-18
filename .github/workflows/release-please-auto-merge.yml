@@ -127,6 +127,11 @@ jobs:
           BOT_LOGIN = "github-actions[bot]"
           # A regular file: no symlink, submodule, directory or executable.
           REGULAR = ("100644", "blob")
+          ARMED_QUERY = (
+              "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
+              "pullRequest(number:$n){id isInMergeQueue autoMergeRequest{enabledAt}}}}"
+          )
+          DEQUEUE_MUTATION = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}"
           STATE_QUERY = (
               "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
               "pullRequest(number:$n){isMergeQueueEnabled mergeStateStatus}}}"
@@ -326,11 +331,36 @@ jobs:
               return queued, state
 
 
-          def refuse(repo: str, pull: Mapping[str, object], app_token: str, messages: Sequence[str]) -> bool:
+          def armed(repo: str, number: int, token: str) -> tuple[str, bool, bool]:
+              """The PR's node id, whether it is in the merge queue, and whether auto-merge is on."""
+              owner, name = repo.split("/")
+              out = gh(token, "api", "graphql", "-f", f"query={ARMED_QUERY}",
+                       "-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={number}")
+              pull = json.loads(out)["data"]["repository"]["pullRequest"]
+              return str(pull["id"]), bool(pull["isInMergeQueue"]), bool(pull["autoMergeRequest"])
+
+
+          def disarm(repo: str, number: int, token: str) -> None:
+              """Leave the PR neither queued nor set to auto-merge, or stop the job saying so.
+
+              Reads the state now, not from the earlier listing: an earlier run may
+              have queued the PR since. `gh pr merge --disable-auto` does nothing
+              to a queued PR, so the queue entry is removed first.
+              """
+              node, queued, auto = armed(repo, number, token)
+              if queued:
+                  gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
+              if auto:
+                  gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+              if (queued or auto) and any(armed(repo, number, token)[1:]):
+                  raise SystemExit(f"::error::#{number} is still queued or set to auto-merge; take it out by hand")
+
+
+          def refuse(repo: str, number: int, app_token: str, messages: Sequence[str]) -> bool:
+              """Report why the PR must not merge, and make sure nothing merges it."""
               for message in messages:
-                  print(f"::error::#{pull['number']}: {message}")
-              if pull.get("autoMergeRequest"):
-                  gh(app_token, "pr", "merge", str(pull["number"]), "-R", repo, "--disable-auto")
+                  print(f"::error::#{number}: {message}")
+              disarm(repo, number, app_token)
               return False
 
 
@@ -342,9 +372,12 @@ jobs:
               author = pull.get("author")
               login = author.get("login") if isinstance(author, Mapping) else None
               if login != app_login:
-                  return refuse(repo, pull, app_token, [f"on a release branch, but opened by {login}, not {app_login}"])
-              # Disarm first, so nothing merges a head pushed between this check
-              # and the approval; the merge below re-arms it for the checked head.
+                  return refuse(repo, number, app_token, [f"on a release branch, but opened by {login}, not {app_login}"])
+              # Turn auto-merge off first, so it merges no head pushed between this
+              # check and the approval; the merge below turns it on again for the
+              # checked head. A queue entry stays unless the check refuses it: a
+              # push takes the PR out of the queue anyway, and removing a sound
+              # entry would restart its checks on every run.
               if pull.get("autoMergeRequest"):
                   gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
               # What the head pinned above changes since it left the base branch,
@@ -363,7 +396,7 @@ jobs:
 
               reasons = refusals({name: (was, now) for name, was, now in tree_changes(tree, merge_base, head)}, read)
               if reasons:
-                  return refuse(repo, {**pull, "autoMergeRequest": None}, app_token, [
+                  return refuse(repo, number, app_token, [
                       *(f"at {head}, {reason}" for reason in reasons),
                       "changes more than release-please writes, so a person must review it",
                   ])

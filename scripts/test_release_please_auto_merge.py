@@ -259,6 +259,48 @@ class TreesAreReadWhole(unittest.TestCase):
         self.assertEqual(len(changes), 800)
 
 
+class ARefusedPrIsDisarmed(unittest.TestCase):
+    """A refusal must leave the PR neither queued nor set to auto-merge."""
+
+    def refuse_with(self, states: list[tuple[bool, bool]]) -> list[tuple[str, ...]]:
+        """Run `refuse` against a PR passing through these (queued, auto-merge) states; the calls made."""
+        calls: list[tuple[str, ...]] = []
+        remaining = list(states)
+
+        def gh(token: str, *args: str) -> str:
+            calls.append(args)
+            if "pullRequest(number:$n){id isInMergeQueue" in args[3]:
+                queued, auto = remaining.pop(0)
+                pull = {"id": "PR_1", "isInMergeQueue": queued, "autoMergeRequest": {"enabledAt": "t"} if auto else None}
+                return '{"data": {"repository": {"pullRequest": %s}}}' % __import__("json").dumps(pull)
+            return ""
+
+        original = SCRIPT["gh"]
+        SCRIPT["gh"] = gh
+        try:
+            self.assertFalse(SCRIPT["refuse"]("o/r", 7, "app", ["why"]))
+        finally:
+            SCRIPT["gh"] = original
+        return calls
+
+    def test_a_queued_pr_is_taken_out_of_the_queue(self) -> None:
+        calls = self.refuse_with([(True, False), (False, False)])
+        self.assertTrue(any("dequeuePullRequest" in " ".join(call) and "id=PR_1" in call for call in calls))
+
+    def test_auto_merge_is_turned_off(self) -> None:
+        calls = self.refuse_with([(False, True), (False, False)])
+        self.assertIn(("pr", "merge", "7", "-R", "o/r", "--disable-auto"), calls)
+
+    def test_the_state_is_read_fresh_not_taken_from_the_listing(self) -> None:
+        calls = self.refuse_with([(False, False)])
+        self.assertEqual(len(calls), 1)
+
+    def test_a_pr_that_stays_queued_stops_the_job(self) -> None:
+        for stuck in ((True, False), (False, True)):
+            with self.subTest(stuck=stuck), self.assertRaises(SystemExit):
+                self.refuse_with([(True, True), stuck])
+
+
 class MergeMethod(unittest.TestCase):
     def test_a_queue_takes_no_method(self) -> None:
         for state in ("CLEAN", "BLOCKED", "UNKNOWN"):
