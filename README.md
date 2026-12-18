@@ -23,6 +23,7 @@ When invoking these reusable workflows, the **caller** must declare the permissi
 | `php-composer-script.yml` | `contents: read` |
 | `php-tests.yml` | `contents: read` |
 | `release-please-reusable.yml` | `contents: write`, `pull-requests: write` |
+| `release-please-auto-merge.yml` | `contents: read`, `pull-requests: write` |
 | `vendor-contracts.yml` | `contents: read`, `id-token: write` |
 
 Example:
@@ -129,6 +130,34 @@ With an environment named, the job fails and names what is missing if no App tok
 The job holds the App key, so every action it runs is pinned to a full commit SHA, and only the mint step reads the key; pin this workflow by SHA too. The tests check each pin's form, not that it is the release it names: when bumping a pin, check the SHA against the upstream tag, and review the action's `dist/` diff between the two SHAs, since that is the code that runs.
 
 The pinned action ref (`openCoreEMR/release-please-action` at the commit of `v5.0.0-oce.9`) is hardcoded — GitHub Actions does not allow expressions in `uses:` references, so it can't be a workflow input.
+
+### `release-please-auto-merge.yml`
+
+Approves and merges the caller's open release PR, so each releasable change on the default branch becomes a release without a person merging the release PR. The release App cannot approve its own PR, so `github-actions[bot]` approves it with the job's `GITHUB_TOKEN`, which needs the org or repository setting that lets Actions approve pull requests. The release App's token then merges it, because a merge made with `GITHUB_TOKEN` starts no workflows, so release-please would never tag it.
+
+The bot approves only a PR the release App opened from a `release-please--branches--` branch, and only when every file it changes is a `CHANGELOG.md` or a modified file whose changed lines are all versions (`version`/`appVersion` keys and `.release-please-manifest.json` entries). Anything else fails the job and turns off the PR's auto-merge, so a writer's push to the release branch does not ride in on the bot's approval. A push made after a run's check is not seen until the next run, the same as any approval that stands after a push.
+
+With a merge queue, the PR is queued once its checks pass. Without one, a PR that can merge now is merged now, and a PR still waiting on required checks gets auto-merge, which the repository must allow. Run it after release-please, and after any job that pushes to the release branch:
+
+```yaml
+jobs:
+  release-please:
+    uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-reusable.yml@<tag>
+    permissions:
+      contents: write
+      pull-requests: write
+    secrets: inherit
+
+  auto-merge-release:
+    needs: release-please
+    uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-auto-merge.yml@<tag>
+    permissions:
+      contents: read
+      pull-requests: write
+    secrets: inherit
+```
+
+It finds the release PR itself instead of reading release-please's outputs, so a run that left the PR unchanged still merges one an earlier run could not. A caller that keeps the App key in an environment passes `environment`, `expected-app-slug` and the secret by name, as for `release-please-reusable.yml`.
 
 ### `base-image-digests.yml`
 

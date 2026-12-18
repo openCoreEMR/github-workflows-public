@@ -1,0 +1,274 @@
+# Release Please auto-merge reusable workflow. Merges the caller's open
+# release PR without a person, so every releasable change on the default
+# branch ships as its own release.
+#
+# The release App cannot approve its own pull request, so the approval comes
+# from github-actions[bot] (this job's GITHUB_TOKEN), and the merge is armed
+# with the release App's token. The merge must not be GITHUB_TOKEN's: a push
+# it makes starts no workflows, so the merge commit would never run
+# release-please and never be tagged.
+#
+# The bot approves only what release-please writes. A writer can push to the
+# release branch, or open a PR from a branch of that name, so before
+# approving, the job checks the PR is the App's own (read from the API, not
+# from git's author lines) and that its diff changes nothing but CHANGELOG.md
+# files and version lines. Anything else fails the job and disarms the merge.
+#
+# A branch with a merge queue gets the PR queued once its checks pass. Without
+# one, a PR that can merge now is merged now; one waiting on required checks
+# gets auto-merge, which the repository must allow.
+#
+# Run it after the release-please job, and after any job that pushes to the
+# release branch (a CHANGELOG formatter), so it approves the final head:
+#
+#   auto-merge-release:
+#     needs: release-please
+#     uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-auto-merge.yml@<version>
+#     permissions:
+#       contents: read
+#       pull-requests: write
+#     secrets: inherit
+#
+# It finds the release PR itself rather than reading release-please's
+# outputs, so a run whose release-please left the PR untouched still merges a
+# PR an earlier run could not.
+name: Release Please auto-merge (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label for the job
+        type: string
+        default: ubuntu-latest
+      environment:
+        description: |
+          GitHub environment holding the release App's key, as for
+          release-please-reusable.yml. Named, expected-app-slug is required.
+        type: string
+        default: ''
+      expected-app-slug:
+        description: |
+          Slug of the release App. Unset, any App the key mints for is
+          accepted; set it when the key lives in an environment.
+        type: string
+        default: ''
+    secrets:
+      RELEASE_PLEASE_PRIVATE_KEY:
+        description: |
+          The release App's private key, passed by name or with `inherit`.
+          With `environment` named, it resolves to that environment's secret.
+        required: false
+
+jobs:
+  auto-merge:
+    name: Approve and merge the release PR
+    runs-on: ${{ inputs.runs-on }}
+    # Empty unless the caller names one; an empty name means no environment.
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      pull-requests: write # github-actions[bot] approves
+    # One run at a time per repo, keeping every queued run: two runs on one
+    # PR would approve it twice.
+    concurrency:
+      group: release-please-auto-merge
+      queue: max
+      cancel-in-progress: false
+    timeout-minutes: 10
+    # As in release-please-reusable.yml: only whether there is a key is
+    # hoisted, and only the mint step reads the key.
+    env:
+      APP_CLIENT_ID: ${{ vars.RELEASE_PLEASE_CLIENT_ID }}
+      HAS_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY != '' }}
+    steps:
+      - name: Mint App token
+        id: app-token
+        if: ${{ env.APP_CLIENT_ID != '' && env.HAS_APP_PRIVATE_KEY == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ env.APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Approve and merge the release PR
+        shell: python
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          EXPECTED_APP_SLUG: ${{ inputs.expected-app-slug }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from collections.abc import Mapping, Sequence
+
+          SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+          # package.json, pyproject.toml, uv.lock, Chart.yaml (version, appVersion)
+          VERSION_LINE_RE = re.compile(rf'^\s*"?(?:version|appVersion)"?\s*[:=]\s*"?{SEMVER}"?,?\s*$')
+          # .release-please-manifest.json, one entry per line or all on one
+          MANIFEST_LINE_RE = re.compile(rf'^\s*{{?(?:\s*"[^"]+"\s*:\s*"{SEMVER}"\s*,?)+\s*}}?\s*$')
+          RELEASE_BRANCH_PREFIX = "release-please--branches--"
+          SETTLE_POLLS = 6
+          SETTLE_SECONDS = 5
+          APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and version lines."
+          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest,latestReviews"
+          STATE_QUERY = (
+              "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
+              "pullRequest(number:$n){isMergeQueueEnabled mergeStateStatus}}}"
+          )
+
+
+          def changed_lines(patch: str) -> list[str]:
+              """The added and removed lines of a unified diff, without their +/- mark."""
+              return [line[1:] for line in patch.splitlines() if line[:1] in ("+", "-")]
+
+
+          def refusals(files: Sequence[Mapping[str, object]]) -> list[str]:
+              """Why this diff is not one release-please wrote; empty when it is."""
+              reasons = []
+              for entry in files:
+                  name = str(entry.get("filename", ""))
+                  status = entry.get("status")
+                  base = name.rsplit("/", 1)[-1]
+                  if base == "CHANGELOG.md":
+                      if status not in ("modified", "added"):
+                          reasons.append(f"{name} is {status}")
+                      continue
+                  if status != "modified":
+                      reasons.append(f"{name} is {status}; only CHANGELOG.md may be added")
+                      continue
+                  patch = entry.get("patch")
+                  if not isinstance(patch, str):
+                      reasons.append(f"{name} has no readable diff")
+                      continue
+                  line_re = MANIFEST_LINE_RE if base == ".release-please-manifest.json" else VERSION_LINE_RE
+                  for line in changed_lines(patch):
+                      if not line_re.match(line):
+                          reasons.append(f"{name} changes a line that is not a version: {line.strip()[:80]!r}")
+              return reasons
+
+
+          def merge_args(queued: bool, state: str) -> list[str] | None:
+              """`gh pr merge` flags for this state, or None when nothing can merge it now."""
+              if queued:
+                  # The queue sets the method, and refuses one passed by hand.
+                  return ["--auto"]
+              match state:
+                  case "CLEAN" | "UNSTABLE" | "HAS_HOOKS":
+                      return ["--merge"]
+                  case "DIRTY" | "DRAFT":
+                      return None
+                  case _:
+                      return ["--auto", "--merge"]
+
+
+          def bot_approved(reviews: object) -> bool:
+              return isinstance(reviews, list) and any(
+                  isinstance(review, Mapping)
+                  and review.get("state") == "APPROVED"
+                  and str((review.get("author") or {}).get("login", "")).endswith("github-actions")
+                  for review in reviews
+              )
+
+
+          def gh(token: str, *args: str) -> str:
+              env = {**os.environ, "GH_TOKEN": token}
+              return subprocess.run(["gh", *args], env=env, stdout=subprocess.PIPE, text=True, check=True).stdout
+
+
+          def merge_state(repo: str, number: int, token: str) -> tuple[bool, str]:
+              """Whether the base branch queues merges, and GitHub's merge state once it settles."""
+              owner, name = repo.split("/")
+              queued, state = False, "UNKNOWN"
+              for _ in range(SETTLE_POLLS):
+                  out = gh(token, "api", "graphql", "-f", f"query={STATE_QUERY}",
+                           "-F", f"o={owner}", "-F", f"r={name}", "-F", f"n={number}")
+                  pull = json.loads(out)["data"]["repository"]["pullRequest"]
+                  queued, state = bool(pull["isMergeQueueEnabled"]), str(pull["mergeStateStatus"])
+                  # BLOCKED can be the approval not counted yet; wait it out.
+                  if state not in ("UNKNOWN", "BLOCKED"):
+                      break
+                  time.sleep(SETTLE_SECONDS)
+              return queued, state
+
+
+          def refuse(repo: str, pull: Mapping[str, object], app_token: str, messages: Sequence[str]) -> bool:
+              for message in messages:
+                  print(f"::error::#{pull['number']}: {message}")
+              if pull.get("autoMergeRequest"):
+                  gh(app_token, "pr", "merge", str(pull["number"]), "-R", repo, "--disable-auto")
+              return False
+
+
+          def handle(repo: str, pull: Mapping[str, object], app_login: str, app_token: str, actions_token: str) -> bool:
+              """Approve and merge one release-branch PR; False when it must not merge."""
+              number = int(str(pull["number"]))
+              head = str(pull["headRefOid"])
+              author = pull.get("author")
+              login = author.get("login") if isinstance(author, Mapping) else None
+              if login != app_login:
+                  return refuse(repo, pull, app_token, [f"on a release branch, but opened by {login}, not {app_login}"])
+              lines = gh(app_token, "api", "--paginate", f"repos/{repo}/pulls/{number}/files",
+                         "--jq", ".[] | {filename, status, patch}")
+              reasons = refusals([json.loads(line) for line in lines.splitlines() if line])
+              if reasons:
+                  return refuse(repo, pull, app_token, [
+                      *(f"at {head}, {reason}" for reason in reasons),
+                      "changes more than release-please writes, so a person must review it",
+                  ])
+              if not bot_approved(pull.get("latestReviews")):
+                  gh(actions_token, "pr", "review", str(number), "-R", repo, "--approve", "--body", APPROVAL_BODY)
+              queued, state = merge_state(repo, number, app_token)
+              args = merge_args(queued, state)
+              if args is None:
+                  print(f"::notice::#{number} is {state}; the next release-please run rewrites it")
+                  return True
+              gh(app_token, "pr", "merge", str(number), "-R", repo, *args, "--match-head-commit", head)
+              print(f"::notice::#{number} at {head} ({state}): gh pr merge {' '.join(args)}")
+              return True
+
+
+          def app_identity(env: Mapping[str, str]) -> tuple[str, str]:
+              """The App token and its bot login, refusing a missing or unexpected App."""
+              token, slug, expected = env["APP_TOKEN"], env["APP_SLUG"], env["EXPECTED_APP_SLUG"]
+              environment = env["ENVIRONMENT_NAME"]
+              if not token:
+                  print("::error::No release App token was minted: set RELEASE_PLEASE_CLIENT_ID and pass "
+                        "RELEASE_PLEASE_PRIVATE_KEY. GITHUB_TOKEN cannot stand in: its merge starts no release run.")
+                  raise SystemExit(1)
+              if environment and not expected:
+                  print(f'::error::Environment "{environment}" is named, but expected-app-slug is not.')
+                  raise SystemExit(1)
+              if expected and slug != expected:
+                  print(f'::error::The token belongs to the App "{slug}", not "{expected}".')
+                  raise SystemExit(1)
+              return token, f"app/{slug}"
+
+
+          def main() -> None:
+              env = os.environ
+              app_token, app_login = app_identity(env)
+              repo = env["REPO"]
+              out = gh(app_token, "pr", "list", "-R", repo, "--base", env["BASE_BRANCH"], "--state", "open",
+                       "--limit", "1000", "--json", PR_FIELDS)
+              pulls = [
+                  pull for pull in json.loads(out)
+                  if str(pull["headRefName"]).startswith(RELEASE_BRANCH_PREFIX) and not pull["isCrossRepository"]
+              ]
+              if not pulls:
+                  print("::notice::No open release PR")
+              results = [handle(repo, pull, app_login, app_token, env["ACTIONS_TOKEN"]) for pull in pulls]
+              if not all(results):
+                  raise SystemExit(1)
+
+
+          if __name__ == "__main__":
+              main()
