@@ -1,0 +1,542 @@
+# Release Please auto-merge reusable workflow. Merges the caller's open
+# release PR without a person, so every releasable change on the default
+# branch ships as its own release.
+#
+# The release App cannot approve its own pull request, so the approval comes
+# from github-actions[bot] (this job's GITHUB_TOKEN), and the merge is armed
+# with the release App's token. The merge must not be GITHUB_TOKEN's: a push
+# it makes starts no workflows, so the merge commit would never run
+# release-please and never be tagged.
+#
+# The bot approves only what release-please writes. A writer can push to the
+# release branch, or open a PR from a branch of that name, so before
+# approving, the job checks the PR is the App's own (read from the API, not
+# from git's author lines) and that its head changes nothing but CHANGELOG.md
+# files and each versioned file's own version, moved as the manifest moves
+# it. It reads the git trees and parses each file on both sides, so the
+# verdict rests on no diff text. Anything else fails the job and disarms the
+# merge. Checking a Chart.yaml needs yq on the runner, as GitHub's images have.
+#
+# A branch with a merge queue gets the PR queued once its checks pass. Without
+# one, it merges with a merge commit, which the repository must allow: a PR
+# that can merge now is merged now; one waiting on required checks gets
+# auto-merge, which the repository must allow too.
+#
+# Run it after the release-please job, and after any job that pushes to the
+# release branch (a CHANGELOG formatter), so it approves the final head:
+#
+#   auto-merge-release:
+#     needs: release-please
+#     uses: openCoreEMR/github-workflows-public/.github/workflows/release-please-auto-merge.yml@<version>
+#     permissions:
+#       contents: read
+#       pull-requests: write
+#     secrets: inherit
+#
+# It finds the release PR itself rather than reading release-please's
+# outputs, so a run whose release-please left the PR untouched still merges a
+# PR an earlier run could not.
+name: Release Please auto-merge (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label for the job
+        type: string
+        default: ubuntu-latest
+      environment:
+        description: |
+          GitHub environment holding the release App's key, as for
+          release-please-reusable.yml. Named, expected-app-slug is required.
+        type: string
+        default: ''
+      expected-app-slug:
+        description: |
+          Slug of the release App. Unset, any App the key mints for is
+          accepted; set it when the key lives in an environment.
+        type: string
+        default: ''
+    secrets:
+      RELEASE_PLEASE_PRIVATE_KEY:
+        description: |
+          The release App's private key, passed by name or with `inherit`.
+          With `environment` named, it resolves to that environment's secret.
+        required: false
+
+jobs:
+  auto-merge:
+    name: Approve and merge the release PR
+    runs-on: ${{ inputs.runs-on }}
+    # Empty unless the caller names one; an empty name means no environment.
+    environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      pull-requests: write # github-actions[bot] approves
+    # One run at a time per repo, keeping every queued run: two runs on one
+    # PR would approve it twice.
+    concurrency:
+      group: release-please-auto-merge
+      queue: max
+      cancel-in-progress: false
+    timeout-minutes: 10
+    # As in release-please-reusable.yml: only whether there is a key is
+    # hoisted, and only the mint step reads the key.
+    env:
+      APP_CLIENT_ID: ${{ vars.RELEASE_PLEASE_CLIENT_ID }}
+      HAS_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY != '' }}
+    steps:
+      - name: Mint App token
+        id: app-token
+        if: ${{ env.APP_CLIENT_ID != '' && env.HAS_APP_PRIVATE_KEY == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ env.APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_PLEASE_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Approve and merge the release PR
+        shell: python
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          ACTIONS_TOKEN: ${{ github.token }}
+          ENVIRONMENT_NAME: ${{ inputs.environment }}
+          EXPECTED_APP_SLUG: ${{ inputs.expected-app-slug }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          import base64
+          import json
+          import os
+          import posixpath
+          import re
+          import subprocess
+          import time
+          import tomllib
+          from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+
+          SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
+          SEMVER_RE = re.compile(SEMVER, re.ASCII)
+          # SEMVER finds version-shaped text; a version field must also be a valid
+          # one: no empty or zero-led identifier (semver.org's own pattern).
+          STRICT_SEMVER_RE = re.compile(
+              r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+              r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?",
+              re.ASCII,  # \d is 0-9 only
+          )
+          MANIFEST = ".release-please-manifest.json"
+          RELEASE_BRANCH_PREFIX = "release-please--branches--"
+          SETTLE_POLLS = 6
+          SETTLE_SECONDS = 5
+          DISARM_ATTEMPTS = 3
+          APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and the released versions."
+          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest"
+          BOT_LOGIN = "github-actions[bot]"
+          # A regular file: no symlink, submodule, directory or executable.
+          REGULAR = ("100644", "blob")
+          ARMED_QUERY = (
+              "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
+              "pullRequest(number:$n){id isInMergeQueue autoMergeRequest{enabledAt}}}}"
+          )
+          DEQUEUE_MUTATION = "mutation($id:ID!){dequeuePullRequest(input:{id:$id}){clientMutationId}}"
+          STATE_QUERY = (
+              "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
+              "pullRequest(number:$n){isMergeQueueEnabled mergeStateStatus}}}"
+          )
+
+          # A git tree entry as (mode, type, sha), and a tree as its entries by name.
+          Entry = tuple[str, str, str]
+          Tree = Mapping[str, Entry]
+          Path = tuple[object, ...]
+
+
+          def tree_changes(tree: Callable[[str], Tree], old: str | None, new: str | None, prefix: str = "") -> Iterator[tuple[str, Entry | None, Entry | None]]:
+              """Each path that differs between two git trees, with its entry on either side.
+
+              Reads the trees themselves, one directory at a time, so nothing depends
+              on a diff listing that GitHub caps or abbreviates. A directory on one
+              side only is walked to its files, so a first CHANGELOG.md in a new
+              directory is judged as the file it is.
+              """
+              before, after = tree(old) if old else {}, tree(new) if new else {}
+              for name in sorted(before.keys() | after.keys()):
+                  was, now = before.get(name), after.get(name)
+                  if was == now:
+                      continue
+                  if (was is None or was[1] == "tree") and (now is None or now[1] == "tree"):
+                      yield from tree_changes(tree, was and was[2], now and now[2], f"{prefix}{name}/")
+                  else:
+                      yield f"{prefix}{name}", was, now
+
+
+          def differences(old: object, new: object, path: Path = ()) -> Iterator[tuple[Path, object, object]]:
+              """Where two parsed documents differ: (path, old value, new value)."""
+              if type(old) is not type(new):
+                  yield path, old, new
+              elif isinstance(old, dict):
+                  for key in sorted(old.keys() | new.keys(), key=str):
+                      if key in old and key in new:
+                          yield from differences(old[key], new[key], (*path, key))
+                      else:
+                          yield (*path, key), old.get(key), new.get(key)
+              elif isinstance(old, list):
+                  if len(old) != len(new):
+                      yield path, old, new
+                  else:
+                      for index, pair in enumerate(zip(old, new)):
+                          yield from differences(*pair, (*path, index))
+              elif old != new:
+                  yield path, old, new
+
+
+          def json_document(text: str) -> object:
+              def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                  if len({key for key, _ in pairs}) != len(pairs):
+                      raise ValueError("a JSON object repeats a key")
+                  return dict(pairs)
+              return json.loads(text, object_pairs_hook=unique)
+
+
+          def yaml_document(text: str) -> object:
+              """A YAML file as yq reads it; the runner image carries yq, and stdlib has no YAML."""
+              try:
+                  done = subprocess.run(["yq", "-o=json", "."], input=text, capture_output=True, text=True, check=False)
+              except FileNotFoundError:
+                  raise ValueError("yq is not installed on this runner, so no Chart.yaml can be checked") from None
+              if done.returncode:
+                  raise ValueError(done.stderr.strip()[:200])
+              return json.loads(done.stdout)
+
+
+          def uv_lock_owner(path: Path, document: object) -> str | None:
+              """The directory of the package a uv.lock version belongs to, when this repository builds it."""
+              if len(path) != 3 or path[0] != "package" or path[2] != "version":
+                  return None
+              source = document["package"][path[1]].get("source")
+              local = (source.get("editable") or source.get("virtual")) if isinstance(source, dict) else None
+              return local if isinstance(local, str) else None
+
+
+          def here(*own: Path) -> Callable[[Path, object], str | None]:
+              """An owner function for a file whose own version sits at one of these paths."""
+              return lambda path, _: "." if path in own else None
+
+
+          # The files whose own version release-please rewrites: how to parse each,
+          # and whose version a path in the parsed document is: a directory
+          # relative to the file's, or None when it is not the file's own to move.
+          VERSION_FILES: Mapping[str, tuple[Callable[[str], object], Callable[[Path, object], str | None]]] = {
+              MANIFEST: (json_document, lambda path, _: str(path[0]) if len(path) == 1 else None),
+              "package.json": (json_document, here(("version",))),
+              "Chart.yaml": (yaml_document, here(("version",), ("appVersion",))),
+              "pyproject.toml": (tomllib.loads, here(("project", "version"), ("tool", "poetry", "version"))),
+              "uv.lock": (tomllib.loads, uv_lock_owner),
+          }
+
+
+          def moves(name: str, before: str, after: str) -> tuple[list[tuple[str, str, str]], list[str]]:
+              """What a version file's change moves, and why it is not a release's.
+
+              Returns each (owning directory, old, new) moved at the file's own version paths,
+              and a reason for everything else the change does. Two checks, because
+              each misses what the other sees. The parsed documents may differ only
+              at the file's own version, so a dependency's `version` never passes for
+              it however the line is written. And the text may differ only in those
+              same version numbers, one for one, so comments and layout the parser
+              drops stay as they were.
+              """
+              parse, owner = VERSION_FILES[MANIFEST if name == MANIFEST else name.rsplit("/", 1)[-1]]
+              try:
+                  old, new = parse(before), parse(after)
+              except ValueError as error:
+                  return [], [f"{name} does not parse: {error}"]
+              moved, reasons = [], []
+              for path, was, now in differences(old, new):
+                  where = ".".join(map(str, path))
+                  directory = owner(path, new)
+                  if directory is None:
+                      reasons.append(f"{name} changes {where}, which is not its own version")
+                  elif not (isinstance(was, str) and isinstance(now, str) and STRICT_SEMVER_RE.fullmatch(was) and STRICT_SEMVER_RE.fullmatch(now)):
+                      reasons.append(f"{name} sets {where} to something other than a version")
+                  else:
+                      moved.append((posixpath.normpath(posixpath.join(posixpath.dirname(name), directory)), was, now))
+              old_lines, new_lines = before.split("\n"), after.split("\n")
+              if len(old_lines) != len(new_lines):
+                  reasons.append(f"{name} adds or removes lines")
+              rewritten = []
+              for was, now in zip(old_lines, new_lines):
+                  if SEMVER_RE.split(was) != SEMVER_RE.split(now):
+                      reasons.append(f"{name} changes text other than a version: {now.strip()[:80]!r}")
+                  rewritten += [pair for pair in zip(SEMVER_RE.findall(was), SEMVER_RE.findall(now)) if pair[0] != pair[1]]
+              if sorted(rewritten) != sorted((was, now) for _, was, now in moved):
+                  reasons.append(f"{name} rewrites a version in its text that is not its own version field")
+              return moved, reasons
+
+
+          def component(name: str, directory: str, components: Iterable[str]) -> str | None:
+              """The manifest key (a directory, or `.` for the root) that owns a version file's move.
+
+              A file's own version belongs to the deepest component containing the
+              file, as a chart under the root release does. A uv.lock row names its
+              package's directory, which must itself be a component: a local
+              dependency outside every component is not the release's to move.
+              """
+              if directory.startswith(".."):
+                  return None
+              if name.rsplit("/", 1)[-1] == "uv.lock":
+                  return next((key for key in components if posixpath.normpath(key) == directory), None)
+              owners = [key for key in components if key == "." or f"{directory}/".startswith(key.rstrip("/") + "/")]
+              return max(owners, key=lambda key: -1 if key == "." else len(key), default=None)
+
+
+          def refusals(changes: Mapping[str, tuple[Entry | None, Entry | None]], read: Callable[[str], str]) -> list[str]:
+              """Why these tree changes are not a release release-please wrote; empty when they are.
+
+              `read` returns a blob's text by sha. A CHANGELOG.md may change freely or
+              be added. Every other changed path must be a version file, changed only
+              at its own version, and only as the manifest moves the version of the
+              component the file belongs to.
+              """
+              reasons, moved = [], {}
+              for name, (was, now) in changes.items():
+                  base = name.rsplit("/", 1)[-1]
+                  if base == "CHANGELOG.md":
+                      if now is None or now[:2] != REGULAR or (was is not None and was[:2] != REGULAR):
+                          reasons.append(f"{name} is removed, or is not a regular file")
+                  elif name != MANIFEST and base not in VERSION_FILES or base == MANIFEST and name != MANIFEST:
+                      reasons.append(f"{name} is not a file release-please versions")
+                  elif was is None or now is None or was[:2] != REGULAR or now[:2] != REGULAR:
+                      reasons.append(f"{name} is added, removed, or not a regular file")
+                  else:
+                      try:
+                          moved[name], found = moves(name, read(was[2]), read(now[2]))
+                      except ValueError as error:
+                          found = [f"{name} is not text: {error}"]
+                      reasons.extend(found)
+              released = {key: (was, now) for key, was, now in moved.pop(MANIFEST, ())}
+              if not released:
+                  reasons.append(f"{MANIFEST} moves no version, so this is no release")
+              try:
+                  components = json_document(read(changes[MANIFEST][1][2])) if released else {}
+              except ValueError:
+                  components = {}
+              for name, own_moves in moved.items():
+                  for directory, was, now in own_moves:
+                      part = component(name, directory, components)
+                      if part is None or released.get(posixpath.normpath(part)) != (was, now):
+                          reasons.append(f"{name} moves {was} to {now}, which the manifest does not do for {part!r}")
+              return reasons
+
+
+          def merge_args(queued: bool, state: str) -> list[str] | None:
+              """`gh pr merge` flags for this state, or None when nothing can merge it now."""
+              if queued:
+                  # The queue sets the method, and refuses one passed by hand.
+                  return ["--auto"]
+              match state:
+                  case "CLEAN" | "UNSTABLE" | "HAS_HOOKS":
+                      return ["--merge"]
+                  case "DIRTY" | "DRAFT":
+                      return None
+                  case _:
+                      return ["--auto", "--merge"]
+
+
+          def bot_approved(reviews: Sequence[Mapping[str, object]], head: str) -> bool:
+              """Whether github-actions[bot] already approved this very head (REST review rows)."""
+              return any(
+                  review.get("state") == "APPROVED"
+                  and (review.get("user") or {}).get("login") == BOT_LOGIN
+                  and review.get("commit_id") == head
+                  for review in reviews
+              )
+
+
+          def gh(token: str, *args: str) -> str:
+              env = {**os.environ, "GH_TOKEN": token}
+              return subprocess.run(["gh", *args], env=env, stdout=subprocess.PIPE, text=True, check=True).stdout
+
+
+          def merge_state(repo: str, number: int, token: str) -> tuple[bool, str]:
+              """Whether the base branch queues merges, and GitHub's merge state once it settles."""
+              owner, name = repo.split("/")
+              queued, state = False, "UNKNOWN"
+              for _ in range(SETTLE_POLLS):
+                  out = gh(token, "api", "graphql", "-f", f"query={STATE_QUERY}",
+                           "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}")
+                  pull = json.loads(out)["data"]["repository"]["pullRequest"]
+                  queued, state = bool(pull["isMergeQueueEnabled"]), str(pull["mergeStateStatus"])
+                  # BLOCKED can be the approval not counted yet; wait it out.
+                  if state not in ("UNKNOWN", "BLOCKED"):
+                      break
+                  time.sleep(SETTLE_SECONDS)
+              return queued, state
+
+
+          def armed(repo: str, number: int, token: str) -> tuple[str, bool, bool]:
+              """The PR's node id, whether it is in the merge queue, and whether auto-merge is on."""
+              owner, name = repo.split("/")
+              out = gh(token, "api", "graphql", "-f", f"query={ARMED_QUERY}",
+                       "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={number}")
+              pull = json.loads(out)["data"]["repository"]["pullRequest"]
+              return str(pull["id"]), bool(pull["isInMergeQueue"]), bool(pull["autoMergeRequest"])
+
+
+          def disarm(repo: str, number: int, token: str) -> None:
+              """Leave the PR neither queued nor set to auto-merge, or stop the job saying so.
+
+              Reads the state now, not from the earlier listing: an earlier run may
+              have queued the PR since. It disarms the PR whatever its head is by
+              now: a newer head is one no run has checked, and may be riding this
+              job's earlier approval, so a person arming it again is the cheaper
+              mistake. `gh pr merge --disable-auto` does nothing
+              to a queued PR, so the queue entry is removed first. Auto-merge can
+              queue the PR between the read and the act, so it reads and acts again.
+              """
+              for _ in range(DISARM_ATTEMPTS):
+                  try:
+                      node, queued, auto = armed(repo, number, token)
+                      if not (queued or auto):
+                          return
+                      if queued:
+                          gh(token, "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-F", f"id={node}")
+                      if auto:
+                          gh(token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+                  except subprocess.CalledProcessError as error:
+                      # Read again before acting again: the request may have worked.
+                      print(f"::warning::#{number}: gh exited {error.returncode} while disarming; reading its state again")
+              if any(armed(repo, number, token)[1:]):
+                  raise SystemExit(f"::error::#{number} is still queued or set to auto-merge; take it out by hand")
+
+
+          def refuse(repo: str, number: int, app_token: str, messages: Sequence[str]) -> bool:
+              """Report why the PR must not merge, and make sure nothing merges it."""
+              for message in messages:
+                  # A path is the writer's text; escaped, it cannot start a workflow command of its own.
+                  escaped = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::error::#{number}: {escaped}")
+              disarm(repo, number, app_token)
+              return False
+
+
+          def handle(repo: str, base: str, pull: Mapping[str, object], app_login: str, app_token: str,
+                     actions_token: str) -> bool:
+              """Approve and merge one release-branch PR; False when it must not merge."""
+              number = int(str(pull["number"]))
+              head = str(pull["headRefOid"])
+              author = pull.get("author")
+              login = author.get("login") if isinstance(author, Mapping) else None
+              if login != app_login:
+                  return refuse(repo, number, app_token, [f"on a release branch, but opened by {login}, not {app_login}"])
+              # Turn auto-merge off first, so it merges no head pushed between this
+              # check and the approval; the merge below turns it on again for the
+              # checked head. A queue entry stays unless the check refuses it: a
+              # push takes the PR out of the queue anyway, and removing a sound
+              # entry would restart its checks on every run.
+              if pull.get("autoMergeRequest"):
+                  gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+              # What the head pinned above changes since it left the base branch,
+              # read from the two git trees, not from a diff listing.
+              merge_base = gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}", "--jq", ".merge_base_commit.sha").strip()
+
+              def tree(sha: str) -> Tree:
+                  listing = json.loads(gh(app_token, "api", f"repos/{repo}/git/trees/{sha}"))
+                  if listing.get("truncated"):
+                      raise ValueError(f"GitHub truncated tree {sha}, so the change was not read whole")
+                  return {str(entry["path"]): (str(entry["mode"]), str(entry["type"]), str(entry["sha"])) for entry in listing["tree"]}
+
+              def read(sha: str) -> str:
+                  blob = gh(app_token, "api", f"repos/{repo}/git/blobs/{sha}", "--jq", ".content")
+                  return base64.b64decode(blob).decode("utf-8")
+
+              reasons = refusals({name: (was, now) for name, was, now in tree_changes(tree, merge_base, head)}, read)
+              if reasons:
+                  return refuse(repo, number, app_token, [
+                      *(f"at {head}, {reason}" for reason in reasons),
+                      "changes more than release-please writes, so a person must review it",
+                  ])
+              # The PR as it is now: the approval and the merge name a head, not a
+              # base, so a PR retargeted or pushed to since the listing stops here.
+              live = json.loads(gh(app_token, "pr", "view", str(number), "-R", repo, "--json", "baseRefName,headRefOid"))
+              if (live["baseRefName"], live["headRefOid"]) != (base, head):
+                  return refuse(repo, number, app_token, [
+                      f"was checked at {head} into {base}, and is now {live['headRefOid']} into {live['baseRefName']}",
+                  ])
+              rows = gh(app_token, "api", "--paginate", f"repos/{repo}/pulls/{number}/reviews",
+                        "--jq", ".[] | {user: {login: .user.login}, state, commit_id}")
+              if not bot_approved([json.loads(row) for row in rows.splitlines() if row], head):
+                  # Pinned to the checked head. A push after the check leaves
+                  # the PR unarmed (disarmed above), and the merge below names
+                  # the checked head, so it refuses the moved one.
+                  gh(actions_token, "api", "--method", "POST", f"repos/{repo}/pulls/{number}/reviews",
+                     "-f", "event=APPROVE", "-f", f"commit_id={head}", "-f", f"body={APPROVAL_BODY}")
+              queued, state = merge_state(repo, number, app_token)
+              args = merge_args(queued, state)
+              if args is None:
+                  print(f"::notice::#{number} is {state}; the next release-please run rewrites it")
+                  return True
+              gh(app_token, "pr", "merge", str(number), "-R", repo, *args, "--match-head-commit", head)
+              print(f"::notice::#{number} at {head} ({state}): gh pr merge {' '.join(args)}")
+              return True
+
+
+          def contained(repo: str, base: str, pull: Mapping[str, object], app_login: str, app_token: str,
+                        actions_token: str) -> bool:
+              """`handle`, with a PR it could not judge disarmed like one it refused.
+
+              A failed request or an unreadable tree must not leave the PR queued
+              from an earlier run, nor stop the PRs after it from being judged.
+              """
+              number = int(str(pull["number"]))
+              try:
+                  try:
+                      return handle(repo, base, pull, app_login, app_token, actions_token)
+                  # Whatever went wrong, a deeply nested document included: not judged is not approved.
+                  except Exception as error:  # noqa: BLE001
+                      return refuse(repo, number, app_token, [f"could not be judged: {type(error).__name__}: {error}"])
+              except (Exception, SystemExit) as error:  # noqa: BLE001 - a PR that cannot be disarmed must not stop the scan
+                  print(f"::error::#{number} could not be disarmed ({error}); take it out of the queue by hand")
+                  return False
+
+
+          def app_identity(env: Mapping[str, str]) -> tuple[str, str]:
+              """The App token and its bot login, refusing a missing or unexpected App."""
+              token, slug, expected = env["APP_TOKEN"], env["APP_SLUG"], env["EXPECTED_APP_SLUG"]
+              environment = env["ENVIRONMENT_NAME"]
+              if not token:
+                  print("::error::No release App token was minted: set RELEASE_PLEASE_CLIENT_ID and pass "
+                        "RELEASE_PLEASE_PRIVATE_KEY. GITHUB_TOKEN cannot stand in: its merge starts no release run.")
+                  raise SystemExit(1)
+              if environment and not expected:
+                  print(f'::error::Environment "{environment}" is named, but expected-app-slug is not.')
+                  raise SystemExit(1)
+              if expected and slug != expected:
+                  print(f'::error::The token belongs to the App "{slug}", not "{expected}".')
+                  raise SystemExit(1)
+              return token, f"app/{slug}"
+
+
+          def main() -> None:
+              env = os.environ
+              app_token, app_login = app_identity(env)
+              repo = env["REPO"]
+              out = gh(app_token, "pr", "list", "-R", repo, "--base", env["BASE_BRANCH"], "--state", "open",
+                       "--limit", "1000", "--json", PR_FIELDS)
+              pulls = [
+                  pull for pull in json.loads(out)
+                  if str(pull["headRefName"]).startswith(RELEASE_BRANCH_PREFIX) and not pull["isCrossRepository"]
+              ]
+              if not pulls:
+                  print("::notice::No open release PR")
+              results = [
+                  contained(repo, env["BASE_BRANCH"], pull, app_login, app_token, env["ACTIONS_TOKEN"]) for pull in pulls
+              ]
+              if not all(results):
+                  raise SystemExit(1)
+
+
+          if __name__ == "__main__":
+              main()
