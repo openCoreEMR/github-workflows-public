@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.10.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.9.0...1.10.0) (2026-12-18)
+
+
+### Features
+
+* **release-please:** add an auto-merge workflow for release PRs ([4eabf4c](https://github.com/openCoreEMR/github-workflows-public/commit/4eabf4c2b1d6cf19f69f09be2f826fcb98a4692f))
+
+
+### Bug Fixes
+
+* **release-please-auto-merge:** close six review findings on the check ([f7bb293](https://github.com/openCoreEMR/github-workflows-public/commit/f7bb293811ae5d84da93308512bc0ac15e1d33f3))
+* **release-please-auto-merge:** close the in-PR review's findings ([2bcb28c](https://github.com/openCoreEMR/github-workflows-public/commit/2bcb28cb448c9fa195fc00df8e3fc0eb761fbf6d))
+* **release-please-auto-merge:** contain every error while judging a PR ([598e8ef](https://github.com/openCoreEMR/github-workflows-public/commit/598e8ef421161b893376a939c65f7090a24a62bb))
+* **release-please-auto-merge:** dequeue a refused release PR ([b880029](https://github.com/openCoreEMR/github-workflows-public/commit/b880029b79c61aaaf343273dc255643efae1715c))
+* **release-please-auto-merge:** judge a release PR by parsing its files ([594df06](https://github.com/openCoreEMR/github-workflows-public/commit/594df06718b68f1817e3731d853906b05174b81c))
+* **release-please-auto-merge:** move a uv.lock row only as a component ([d0f9c79](https://github.com/openCoreEMR/github-workflows-public/commit/d0f9c79068f42e0678d8a4af8c7a516d9ec1e6ce))
+* **release-please-auto-merge:** split patch text on newline only ([e73dc3c](https://github.com/openCoreEMR/github-workflows-public/commit/e73dc3cd153c1ba6f185a0fffcddd13570b0cc66))
+* **release-please-auto-merge:** tie each version file to its component ([1789fbb](https://github.com/openCoreEMR/github-workflows-public/commit/1789fbb2d568a40c62dba79f3eb3a6da9cc76976))
+* **release-please:** anchor the auto-merge check to release versions ([66f32d3](https://github.com/openCoreEMR/github-workflows-public/commit/66f32d3e7e6e5b2d903e9192e1293734a31b68fd))
+* **release-please:** approve only a fully listed, unmoved release head ([c255a87](https://github.com/openCoreEMR/github-workflows-public/commit/c255a87b667088cb67cb79585d2a315fd8398c6f))
+* **release-please:** refuse a dependency pinned to the release version ([647c5a1](https://github.com/openCoreEMR/github-workflows-public/commit/647c5a19743396f70c649ed7d302753c1818574f))
+* **release-please:** tighten what the auto-merge job approves ([d8f5910](https://github.com/openCoreEMR/github-workflows-public/commit/d8f5910a342a6c73a7b91da5cbc4454707f6e28d))
+
 ## [1.9.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.8.0...1.9.0) (2026-12-17)
 
 
