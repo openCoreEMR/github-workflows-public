@@ -143,10 +143,19 @@ jobs:
           )
 
 
+          def patch_lines(patch: str) -> list[str]:
+              """A patch's lines as git splits them: on newline only, less one trailing CR.
+
+              `str.splitlines` also splits on CR, form feed and Unicode separators,
+              which would hide what follows one of them inside a changed line.
+              """
+              return [line.removesuffix("\r") for line in patch.split("\n")]
+
+
           def versions(patch: str, mark: str) -> frozenset[str]:
               """The versions on a patch's removed (`-`) or added (`+`) lines."""
               return frozenset(
-                  found for line in patch.splitlines() if line[:1] == mark for found in SEMVER_RE.findall(line)
+                  found for line in patch_lines(patch) if line[:1] == mark for found in SEMVER_RE.findall(line)
               )
 
 
@@ -185,7 +194,7 @@ jobs:
                       reasons.append(f"{name} has no readable diff")
                       continue
                   line_re = MANIFEST_LINE_RE if name == MANIFEST else VERSION_LINE_RES[base]
-                  for line in patch.splitlines():
+                  for line in patch_lines(patch):
                       mark, text = line[:1], line[1:]
                       if mark not in released:
                           continue
