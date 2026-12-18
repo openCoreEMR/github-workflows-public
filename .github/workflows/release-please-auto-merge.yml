@@ -11,9 +11,11 @@
 # The bot approves only what release-please writes. A writer can push to the
 # release branch, or open a PR from a branch of that name, so before
 # approving, the job checks the PR is the App's own (read from the API, not
-# from git's author lines) and that its head's diff changes nothing but
-# CHANGELOG.md files and the version lines the manifest moves. Anything else
-# fails the job and disarms the merge.
+# from git's author lines) and that its head changes nothing but CHANGELOG.md
+# files and each versioned file's own version, moved as the manifest moves
+# it. It reads the git trees and parses each file on both sides, so the
+# verdict rests on no diff text. Anything else fails the job and disarms the
+# merge. Checking a Chart.yaml needs yq on the runner, as GitHub's images have.
 #
 # A branch with a merge queue gets the PR queued once its checks pass. Without
 # one, it merges with a merge commit, which the repository must allow: a PR
@@ -105,131 +107,178 @@ jobs:
           REPO: ${{ github.repository }}
           BASE_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          import base64
           import json
           import os
           import re
           import subprocess
           import time
           import tomllib
-          from collections.abc import Mapping, Sequence
+          from collections.abc import Callable, Iterator, Mapping, Sequence
 
           SEMVER = r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?"
-          # The files whose own version release-please rewrites, and the one line
-          # shape it writes there: a top-level key, so a nested dependency's
-          # `version` never matches. A uv.lock dependency change also moves its
-          # hash lines, which match nothing; pyproject.toml is parsed besides.
-          VERSION_LINE_RES = {
-              "package.json": re.compile(rf'^  "version": "{SEMVER}",?$'),
-              "Chart.yaml": re.compile(rf'^(?:version|appVersion): "?{SEMVER}"?$'),
-              "uv.lock": re.compile(rf'^version = "{SEMVER}"$'),
-              "pyproject.toml": re.compile(rf'^version = "{SEMVER}"$'),
-          }
-          # .release-please-manifest.json, one entry per line or all on one
-          MANIFEST_ENTRY = rf'"[^"]+"\s*:\s*"{SEMVER}"'
-          MANIFEST_LINE_RE = re.compile(rf'^\s*{{?\s*{MANIFEST_ENTRY}(?:\s*,\s*{MANIFEST_ENTRY})*\s*,?\s*}}?\s*$')
           SEMVER_RE = re.compile(SEMVER)
           MANIFEST = ".release-please-manifest.json"
           RELEASE_BRANCH_PREFIX = "release-please--branches--"
           SETTLE_POLLS = 6
           SETTLE_SECONDS = 5
-          APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and version lines."
-          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest,changedFiles"
-          # The compare endpoint lists at most this many files.
-          FILES_LISTED_MAX = 300
+          APPROVAL_BODY = "Approved by the release auto-merge: this PR changes only CHANGELOG.md files and the released versions."
+          PR_FIELDS = "number,author,headRefName,headRefOid,isCrossRepository,autoMergeRequest"
           BOT_LOGIN = "github-actions[bot]"
+          # A regular file: no symlink, submodule, directory or executable.
+          REGULAR = ("100644", "blob")
           STATE_QUERY = (
               "query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){"
               "pullRequest(number:$n){isMergeQueueEnabled mergeStateStatus}}}"
           )
 
+          # A git tree entry as (mode, type, sha), and a tree as its entries by name.
+          Entry = tuple[str, str, str]
+          Tree = Mapping[str, Entry]
+          Path = tuple[object, ...]
 
-          def patch_lines(patch: str) -> list[str]:
-              """A patch's lines as git splits them: on newline only, less one trailing CR.
 
-              `str.splitlines` also splits on CR, form feed and Unicode separators,
-              which would hide what follows one of them inside a changed line.
+          def tree_changes(tree: Callable[[str], Tree], old: str, new: str, prefix: str = "") -> Iterator[tuple[str, Entry | None, Entry | None]]:
+              """Each path that differs between two git trees, with its entry on either side.
+
+              Reads the trees themselves, one directory at a time, so nothing depends
+              on a diff listing that GitHub caps or abbreviates.
               """
-              return [line.removesuffix("\r") for line in patch.split("\n")]
+              before, after = tree(old), tree(new)
+              for name in sorted(before.keys() | after.keys()):
+                  was, now = before.get(name), after.get(name)
+                  if was == now:
+                      continue
+                  if was and now and was[1] == now[1] == "tree":
+                      yield from tree_changes(tree, was[2], now[2], f"{prefix}{name}/")
+                  else:
+                      yield f"{prefix}{name}", was, now
 
 
-          def versions(patch: str, mark: str) -> frozenset[str]:
-              """The versions on a patch's removed (`-`) or added (`+`) lines."""
-              return frozenset(
-                  found for line in patch_lines(patch) if line[:1] == mark for found in SEMVER_RE.findall(line)
-              )
+          def differences(old: object, new: object, path: Path = ()) -> Iterator[tuple[Path, object, object]]:
+              """Where two parsed documents differ: (path, old value, new value)."""
+              if type(old) is not type(new):
+                  yield path, old, new
+              elif isinstance(old, dict):
+                  for key in sorted(old.keys() | new.keys(), key=str):
+                      if key in old and key in new:
+                          yield from differences(old[key], new[key], (*path, key))
+                      else:
+                          yield (*path, key), old.get(key), new.get(key)
+              elif isinstance(old, list):
+                  if len(old) != len(new):
+                      yield path, old, new
+                  else:
+                      for index, pair in enumerate(zip(old, new)):
+                          yield from differences(*pair, (*path, index))
+              elif old != new:
+                  yield path, old, new
 
 
-          def refusals(files: Sequence[Mapping[str, object]], changed: int) -> list[str]:
-              """Why this diff is not one release-please wrote; empty when it is.
+          def json_document(text: str) -> object:
+              def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                  if len({key for key, _ in pairs}) != len(pairs):
+                      raise ValueError("a JSON object repeats a key")
+                  return dict(pairs)
+              return json.loads(text, object_pairs_hook=unique)
 
-              `changed` is GitHub's count of changed files: a listing short of it
-              hides files the check never read. A version file may move a version
-              only from one the manifest removes to one it adds, so a dependency's
-              pin cannot pass as the release's own version.
+
+          def yaml_document(text: str) -> object:
+              """A YAML file as yq reads it; the runner image carries yq, and stdlib has no YAML."""
+              try:
+                  done = subprocess.run(["yq", "-o=json", "."], input=text, capture_output=True, text=True, check=False)
+              except FileNotFoundError:
+                  raise ValueError("yq is not installed on this runner, so no Chart.yaml can be checked") from None
+              if done.returncode:
+                  raise ValueError(done.stderr.strip()[:200])
+              return json.loads(done.stdout)
+
+
+          def own_uv_lock_version(path: Path, document: object) -> bool:
+              """A uv.lock package's version, for a package built from this repository."""
+              if len(path) != 3 or path[0] != "package" or path[2] != "version":
+                  return False
+              source = document["package"][path[1]].get("source")
+              return isinstance(source, dict) and bool(source.keys() & {"editable", "virtual"})
+
+
+          # The files whose own version release-please rewrites: how to parse each,
+          # and which paths in the parsed document are its own version.
+          VERSION_FILES: Mapping[str, tuple[Callable[[str], object], Callable[[Path, object], bool]]] = {
+              MANIFEST: (json_document, lambda path, _: len(path) == 1),
+              "package.json": (json_document, lambda path, _: path == ("version",)),
+              "Chart.yaml": (yaml_document, lambda path, _: path in (("version",), ("appVersion",))),
+              "pyproject.toml": (tomllib.loads, lambda path, _: path in (("project", "version"), ("tool", "poetry", "version"))),
+              "uv.lock": (tomllib.loads, own_uv_lock_version),
+          }
+
+
+          def moves(name: str, before: str, after: str) -> tuple[list[tuple[str, str]], list[str]]:
+              """What a version file's change moves, and why it is not a release's.
+
+              Returns the (old, new) versions moved at the file's own version paths,
+              and a reason for everything else the change does. Two checks, because
+              each misses what the other sees. The parsed documents may differ only
+              at the file's own version, so a dependency's `version` never passes for
+              it however the line is written. And the text may differ only in version
+              numbers, so comments and layout the parser drops stay as they were.
               """
-              if changed >= FILES_LISTED_MAX or len(files) != changed:
-                  return [f"GitHub listed {len(files)} of {changed} changed files, so the diff was not read whole"]
-              manifest = next((entry for entry in files if entry.get("filename") == MANIFEST), None)
-              manifest_patch = manifest.get("patch") if manifest else None
-              if not isinstance(manifest_patch, str):
-                  return [f"{MANIFEST} is not changed, so this is no release"]
-              released = {"-": versions(manifest_patch, "-"), "+": versions(manifest_patch, "+")}
-              reasons = []
-              for entry in files:
-                  name = str(entry.get("filename", ""))
-                  status = entry.get("status")
+              parse, own = VERSION_FILES[MANIFEST if name == MANIFEST else name.rsplit("/", 1)[-1]]
+              try:
+                  old, new = parse(before), parse(after)
+              except ValueError as error:
+                  return [], [f"{name} does not parse: {error}"]
+              moved, reasons = [], []
+              for path, was, now in differences(old, new):
+                  where = ".".join(map(str, path))
+                  if not own(path, new):
+                      reasons.append(f"{name} changes {where}, which is not its own version")
+                  elif not (isinstance(was, str) and isinstance(now, str) and SEMVER_RE.fullmatch(was) and SEMVER_RE.fullmatch(now)):
+                      reasons.append(f"{name} sets {where} to something other than a version")
+                  else:
+                      moved.append((was, now))
+              old_lines, new_lines = before.split("\n"), after.split("\n")
+              if len(old_lines) != len(new_lines):
+                  reasons.append(f"{name} adds or removes lines")
+              for was, now in zip(old_lines, new_lines):
+                  pairs = list(zip(SEMVER_RE.findall(was), SEMVER_RE.findall(now)))
+                  if SEMVER_RE.split(was) != SEMVER_RE.split(now) or any(pair not in moved for pair in pairs if pair[0] != pair[1]):
+                      reasons.append(f"{name} changes text other than its own version: {now.strip()[:80]!r}")
+              return moved, reasons
+
+
+          def refusals(changes: Mapping[str, tuple[Entry | None, Entry | None]], read: Callable[[str], str]) -> list[str]:
+              """Why these tree changes are not a release release-please wrote; empty when they are.
+
+              `read` returns a blob's text by sha. A CHANGELOG.md may change freely or
+              be added. Every other changed path must be a version file, changed only
+              at its own version, and only from a version the manifest moves to the
+              one it moves it to.
+              """
+              reasons, moved = [], {}
+              for name, (was, now) in changes.items():
                   base = name.rsplit("/", 1)[-1]
                   if base == "CHANGELOG.md":
-                      if status not in ("modified", "added"):
-                          reasons.append(f"{name} is {status}")
-                      continue
-                  if status != "modified":
-                      reasons.append(f"{name} is {status}; only CHANGELOG.md may be added")
-                      continue
-                  if base not in VERSION_LINE_RES and name != MANIFEST:
+                      if now is None or now[:2] != REGULAR or (was is not None and was[:2] != REGULAR):
+                          reasons.append(f"{name} is removed, or is not a regular file")
+                  elif name != MANIFEST and base not in VERSION_FILES or base == MANIFEST and name != MANIFEST:
                       reasons.append(f"{name} is not a file release-please versions")
-                      continue
-                  patch = entry.get("patch")
-                  if not isinstance(patch, str):
-                      reasons.append(f"{name} has no readable diff")
-                      continue
-                  line_re = MANIFEST_LINE_RE if name == MANIFEST else VERSION_LINE_RES[base]
-                  for line in patch_lines(patch):
-                      mark, text = line[:1], line[1:]
-                      if mark not in released:
-                          continue
-                      if not line_re.match(text):
-                          reasons.append(f"{name} changes a line that is not a version: {text.strip()[:80]!r}")
-                      elif SEMVER_RE.findall(text)[0] not in released[mark]:
-                          reasons.append(f"{name} moves a version the manifest does not: {text.strip()[:80]!r}")
+                  elif was is None or now is None or was[:2] != REGULAR or now[:2] != REGULAR:
+                      reasons.append(f"{name} is added, removed, or not a regular file")
+                  else:
+                      try:
+                          moved[name], found = moves(name, read(was[2]), read(now[2]))
+                      except ValueError as error:
+                          found = [f"{name} is not text: {error}"]
+                      reasons.extend(found)
+              released = frozenset(moved.get(MANIFEST, ()))
+              if not released:
+                  reasons.append(f"{MANIFEST} moves no version, so this is no release")
+              reasons.extend(
+                  f"{name} moves {was} to {now}, which the manifest does not"
+                  for name, pairs in moved.items() for was, now in pairs if (was, now) not in released
+              )
               return reasons
-
-
-          def without_own_version(document: Mapping[str, object]) -> dict[str, object]:
-              """A parsed pyproject.toml less `project.version` and `tool.poetry.version`."""
-              stripped = {key: value for key, value in document.items() if key not in ("project", "tool")}
-              project = document.get("project")
-              if isinstance(project, Mapping):
-                  stripped["project"] = {key: value for key, value in project.items() if key != "version"}
-              tool = document.get("tool")
-              if isinstance(tool, Mapping):
-                  poetry = tool.get("poetry")
-                  stripped["tool"] = {**tool, **(
-                      {"poetry": {key: value for key, value in poetry.items() if key != "version"}}
-                      if isinstance(poetry, Mapping) else {}
-                  )}
-              return stripped
-
-
-          def pyproject_refusal(name: str, before: str, after: str) -> str | None:
-              """Why a pyproject.toml change is more than its own version; None when it is not."""
-              try:
-                  old, new = tomllib.loads(before), tomllib.loads(after)
-              except tomllib.TOMLDecodeError as error:
-                  return f"{name} does not parse: {error}"
-              if without_own_version(old) != without_own_version(new):
-                  return f"{name} changes more than the project's own version"
-              return None
 
 
           def merge_args(queued: bool, state: str) -> list[str] | None:
@@ -298,17 +347,21 @@ jobs:
               # and the approval; the merge below re-arms it for the checked head.
               if pull.get("autoMergeRequest"):
                   gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
-              # The diff of the head pinned above, not of whatever the PR's head is by now.
-              compare = json.loads(gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}"))
-              files = compare.get("files") or []
-              reasons = refusals(files, int(str(pull["changedFiles"])))
-              merge_base = str(compare["merge_base_commit"]["sha"])
-              for name in (str(entry["filename"]) for entry in files if str(entry["filename"]).endswith("pyproject.toml")):
-                  before, after = (gh(app_token, "api", "-H", "Accept: application/vnd.github.raw+json",
-                                      f"repos/{repo}/contents/{name}?ref={ref}") for ref in (merge_base, head))
-                  reason = pyproject_refusal(name, before, after)
-                  if reason:
-                      reasons.append(reason)
+              # What the head pinned above changes since it left the base branch,
+              # read from the two git trees, not from a diff listing.
+              merge_base = gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}", "--jq", ".merge_base_commit.sha").strip()
+
+              def tree(sha: str) -> Tree:
+                  listing = json.loads(gh(app_token, "api", f"repos/{repo}/git/trees/{sha}"))
+                  if listing.get("truncated"):
+                      raise SystemExit(f"::error::#{number}: GitHub truncated tree {sha}, so the change was not read whole")
+                  return {str(entry["path"]): (str(entry["mode"]), str(entry["type"]), str(entry["sha"])) for entry in listing["tree"]}
+
+              def read(sha: str) -> str:
+                  blob = gh(app_token, "api", f"repos/{repo}/git/blobs/{sha}", "--jq", ".content")
+                  return base64.b64decode(blob).decode("utf-8")
+
+              reasons = refusals({name: (was, now) for name, was, now in tree_changes(tree, merge_base, head)}, read)
               if reasons:
                   return refuse(repo, {**pull, "autoMergeRequest": None}, app_token, [
                       *(f"at {head}, {reason}" for reason in reasons),

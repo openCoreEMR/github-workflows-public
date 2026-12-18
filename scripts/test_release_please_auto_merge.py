@@ -5,14 +5,13 @@ Run with `python3 -m unittest discover -s scripts`. The tests take the
 file and load it, so they test the script the job runs, not a copy.
 
 The job approves as github-actions[bot] whatever passes `refusals`, so most
-tests try to slip something other than a release past it. The diffs are the
-shapes release-please wrote in the org's repositories in December 2026.
+tests try to slip something other than a release past it. The YAML tests
+run yq, as the job does.
 """
 
 from __future__ import annotations
 
 import re
-import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -36,176 +35,228 @@ def load() -> dict[str, Any]:
 
 SCRIPT = load()
 refusals = SCRIPT["refusals"]
+tree_changes = SCRIPT["tree_changes"]
 merge_args = SCRIPT["merge_args"]
 bot_approved = SCRIPT["bot_approved"]
-pyproject_refusal = SCRIPT["pyproject_refusal"]
+
+MANIFEST = ".release-please-manifest.json"
+Files = dict[str, str]
 
 
-def manifest(*pairs: tuple[str, str]) -> dict[str, object]:
-    """A manifest diff moving each (old, new) version, one entry per line."""
-    removed = [f'-  "c{i}": "{old}",' for i, (old, _) in enumerate(pairs)]
-    added = [f'+  "c{i}": "{new}",' for i, (_, new) in enumerate(pairs)]
-    return modified(".release-please-manifest.json", *removed, *added)
+def blob(text: str, mode: str = "100644", kind: str = "blob") -> tuple[str, str, str]:
+    """A tree entry whose sha is its own text, so `read` is the identity."""
+    return (mode, kind, text)
 
 
-DEFAULT_MANIFEST = ("1.0.0", "1.1.0")
+def judged(before: Files, after: Files) -> list[str]:
+    """`refusals` for a change from one set of files to another.
+
+    Unless the files carry a manifest, one moving 1.0.0 to 1.1.0 is added.
+    """
+    if MANIFEST not in before and MANIFEST not in after:
+        before = {**before, MANIFEST: '{\n  ".": "1.0.0"\n}\n'}
+        after = {**after, MANIFEST: '{\n  ".": "1.1.0"\n}\n'}
+    changes = {
+        name: (blob(before[name]) if name in before else None, blob(after[name]) if name in after else None)
+        for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)
+    }
+    return refusals(changes, lambda sha: sha)
 
 
-def checked(files: list[dict[str, object]]) -> list[str]:
-    """`refusals` with GitHub's changed-file count equal to the listing, and a
-    manifest moving 1.0.0 to 1.1.0 when the files carry none."""
-    if not any(entry["filename"] == ".release-please-manifest.json" for entry in files):
-        files = [*files, manifest(DEFAULT_MANIFEST)]
-    return refusals(files, len(files))
+def bumped(name: str, text: str, old: str = "1.0.0", new: str = "1.1.0", count: int = 1) -> tuple[Files, Files]:
+    """A file before and after its first `count` mentions of `old` become `new`."""
+    return {name: text}, {name: text.replace(old, new, count)}
 
 
-def modified(filename: str, *lines: str) -> dict[str, object]:
-    return {"filename": filename, "status": "modified", "patch": "@@ -1,3 +1,3 @@\n" + "\n".join(lines)}
-
-
-CHANGELOG = {"filename": "apps/web/CHANGELOG.md", "status": "modified", "patch": "+## [1.86.2]\n+* anything at all"}
+PACKAGE_JSON = '{\n  "name": "web",\n  "version": "1.0.0",\n  "dependencies": {\n    "left-pad": "1.0.0"\n  }\n}\n'
+CHART = "apiVersion: v2\nname: x\nversion: 1.0.0\nappVersion: \"1.0.0\"\ndependencies:\n  - name: y\n    version: 1.0.0\n"
+PYPROJECT = '[project]\nname = "x"\nversion = "1.0.0"\ndependencies = ["y==1.0.0"]\n\n[tool.poetry.dependencies.z]\nversion = "1.0.0"\n'
+UV_LOCK = (
+    'version = 1\n\n[[package]]\nname = "dep"\nversion = "1.0.0"\nsource = { registry = "https://pypi.org/simple" }\n'
+    'sdist = { url = "https://x", hash = "sha256:00" }\n\n'
+    '[[package]]\nname = "x"\nversion = "1.0.0"\nsource = { editable = "." }\n'
+)
 
 
 class ReleasesPass(unittest.TestCase):
     def test_fe_harness_multi_component(self) -> None:
-        files = [
-            CHANGELOG,
-            modified(".release-please-manifest.json", '-  "apps/web": "1.85.0",', '-  "packages/api-contracts": "1.50.0"',
-                     '+  "apps/web": "1.86.0",', '+  "packages/api-contracts": "1.51.0"'),
-            modified("apps/web/package.json", '   "name": "web",', '-  "version": "1.85.0",', '+  "version": "1.86.0",'),
-        ]
-        self.assertEqual(checked(files), [])
+        before = {
+            MANIFEST: '{\n  "apps/web": "1.85.0",\n  "packages/api-contracts": "1.50.0"\n}\n',
+            "apps/web/package.json": '{\n  "name": "web",\n  "version": "1.85.0",\n  "private": true\n}\n',
+            "packages/api-contracts/package.json": '{\n  "version": "1.50.0"\n}\n',
+            "apps/web/CHANGELOG.md": "# Changelog\n",
+        }
+        after = {
+            MANIFEST: before[MANIFEST].replace("1.85.0", "1.86.0").replace("1.50.0", "1.51.0"),
+            "apps/web/package.json": before["apps/web/package.json"].replace("1.85.0", "1.86.0"),
+            "packages/api-contracts/package.json": '{\n  "version": "1.51.0"\n}\n',
+            "apps/web/CHANGELOG.md": "# Changelog\n\n## [1.86.0]\n* anything at all\n",
+        }
+        self.assertEqual(judged(before, after), [])
 
-    def test_api_harness_python_and_chart(self) -> None:
-        files = [
-            manifest(("3.140.0", "3.141.0"), ("3.88.0", "3.88.1")),
-            modified("pyproject.toml", '-version = "3.140.0"', '+version = "3.141.0"'),
-            modified("charts/oce-api/Chart.yaml", "-version: 3.88.0", "+version: 3.88.1"),
-        ]
-        self.assertEqual(checked(files), [])
+    def test_python_chart_and_lockfile(self) -> None:
+        before = {"pyproject.toml": PYPROJECT, "uv.lock": UV_LOCK, "charts/x/Chart.yaml": CHART}
+        after = {
+            "pyproject.toml": PYPROJECT.replace("1.0.0", "1.1.0", 1),
+            # The second package is the repository's own.
+            "uv.lock": "1.1.0".join(UV_LOCK.rsplit("1.0.0", 1)),
+            "charts/x/Chart.yaml": CHART.replace("1.0.0", "1.1.0", 2),
+        }
+        self.assertEqual(judged(before, after), [])
 
-    def test_ensora_uv_lock_and_app_version(self) -> None:
-        files = [
-            manifest(("5.12.3", "5.12.4")),
-            modified("uv.lock", '-version = "5.12.3"', '+version = "5.12.4"'),
-            modified("charts/oce-ensora-adapter/Chart.yaml", "-appVersion: 5.12.3", "+appVersion: 5.12.4"),
-        ]
-        self.assertEqual(checked(files), [])
+    def test_poetry_version(self) -> None:
+        self.assertEqual(judged(*bumped("pyproject.toml", '[tool.poetry]\nname = "x"\nversion = "1.0.0"\n')), [])
 
     def test_authz_single_line_manifest(self) -> None:
-        self.assertEqual(checked([modified(".release-please-manifest.json", '-{".":"1.22.0"}', '+{".":"1.23.0"}')]), [])
-        two = modified(".release-please-manifest.json", '-{".":"1.0.0", "a":"2.0.0"}', '+{".":"1.1.0","a":"2.1.0"}')
-        self.assertEqual(checked([two]), [])
+        self.assertEqual(judged({MANIFEST: '{".":"1.22.0"}'}, {MANIFEST: '{".":"1.23.0"}'}), [])
+        two = '{".":"1.0.0", "a":"2.0.0"}\n'
+        self.assertEqual(judged({MANIFEST: two}, {MANIFEST: two.replace("1.0.0", "1.1.0").replace("2.0.0", "2.1.0")}), [])
 
     def test_a_first_release_adds_its_changelog(self) -> None:
-        self.assertEqual(checked([{**CHANGELOG, "status": "added"}]), [])
+        self.assertEqual(judged({}, {"CHANGELOG.md": "# Changelog\n"}), [])
 
     def test_a_prerelease_version(self) -> None:
-        files = [manifest(("1.0.0", "1.1.0-rc.1")),
-                 modified("package.json", '-  "version": "1.0.0",', '+  "version": "1.1.0-rc.1",')]
-        self.assertEqual(checked(files), [])
+        before = {MANIFEST: '{".":"1.0.0"}', "package.json": '{\n  "version": "1.0.0"\n}\n'}
+        after = {MANIFEST: '{".":"1.1.0-rc.1"}', "package.json": '{\n  "version": "1.1.0-rc.1"\n}\n'}
+        self.assertEqual(judged(before, after), [])
+
+    def test_a_crlf_file(self) -> None:
+        self.assertEqual(judged(*bumped("Chart.yaml", "name: x\r\nversion: 1.0.0\r\n")), [])
 
 
 class AnythingElseIsRefused(unittest.TestCase):
-    def test_no_manifest_change_is_no_release(self) -> None:
-        self.assertTrue(refusals([CHANGELOG], 1))
+    def refused(self, before: Files, after: Files) -> None:
+        self.assertTrue(judged(before, after))
 
-    def test_a_dependency_version_the_manifest_does_not_move(self) -> None:
-        self.assertTrue(checked([modified("charts/x/Chart.yaml", "-    version: 12.1.0", "+    version: 12.0.0")]))
-        self.assertTrue(checked([modified("uv.lock", '-version = "2.31.0"', '+version = "2.30.0"')]))
-        self.assertTrue(checked([modified("pyproject.toml", '+version = "0.1.0"')]))
-        # The release's old version may not be re-added, nor its new one removed.
-        self.assertTrue(checked([modified("Chart.yaml", "+version: 1.0.0")]))
-        self.assertTrue(checked([modified("Chart.yaml", "-version: 1.1.0")]))
+    def test_a_manifest_that_moves_nothing_is_no_release(self) -> None:
+        same = {MANIFEST: '{".":"1.0.0"}'}
+        self.refused({**same, "CHANGELOG.md": "a"}, {**same, "CHANGELOG.md": "b"})
 
-    def test_a_dependency_pinned_to_the_release_version(self) -> None:
-        """A writer moves a nested dependency to exactly the versions the manifest moves."""
-        self.assertTrue(checked([modified("Chart.yaml", "-    version: 1.0.0", "+    version: 1.1.0")]))
-        self.assertTrue(checked([modified("package.json", '-    "version": "1.0.0",', '+    "version": "1.1.0",')]))
+    def test_a_dependency_moved_exactly_as_the_release_moves(self) -> None:
+        """The writer moves a dependency from the release's old version to its new one."""
+        self.refused({"package.json": PACKAGE_JSON}, {"package.json": "1.1.0".join(PACKAGE_JSON.rsplit("1.0.0", 1))})
+        self.refused({"Chart.yaml": CHART}, {"Chart.yaml": "1.1.0".join(CHART.rsplit("1.0.0", 1))})
+        self.refused({"pyproject.toml": PYPROJECT}, {"pyproject.toml": "1.1.0".join(PYPROJECT.rsplit("1.0.0", 1))})
+        self.refused({"pyproject.toml": PYPROJECT}, {"pyproject.toml": PYPROJECT.replace("y==1.0.0", "y==1.1.0")})
+        self.refused(*bumped("uv.lock", UV_LOCK))
 
-    def test_content_hidden_behind_a_line_separator(self) -> None:
-        """Git splits patch lines on newline only; JSON and YAML read these as breaks."""
-        for separator in ("\r", "\x85", "\u2028", "\x0c"):
+    def test_a_dependency_written_like_the_top_level_version(self) -> None:
+        """Indentation and layout say nothing about which key a line belongs to."""
+        package = '{\n  "version": "0.5.0",\n  "dependencies": {\n  "version": "1.0.0"\n  }\n}\n'
+        self.refused(*bumped("package.json", package))
+        self.refused(*bumped("Chart.yaml", "version: 0.5.0\ndependencies: [{name: y,\nversion: 1.0.0}]\n"))
+        self.refused(*bumped("uv.lock", '[[package]]\nname = "dep"\nversion = "1.0.0"\n'))
+
+    def test_a_repeated_key(self) -> None:
+        self.refused(*bumped("package.json", '{\n  "version": "0.5.0",\n  "version": "1.0.0"\n}\n'))
+
+    def test_a_version_the_manifest_does_not_move(self) -> None:
+        self.refused(*bumped("package.json", '{\n  "version": "2.0.0"\n}\n', "2.0.0", "2.0.1"))
+        # Nor backwards: the release's new version to its old one.
+        self.refused(*bumped("Chart.yaml", "version: 1.1.0\n", "1.1.0", "1.0.0"))
+
+    def test_a_value_that_is_not_a_version(self) -> None:
+        self.refused(*bumped("Chart.yaml", "version: 1.0.0\n", "1.0.0", "latest"))
+        self.refused({MANIFEST: '{".":"1.0.0"}'}, {MANIFEST: '{".":"main"}'})
+        self.refused({MANIFEST: '{".":"1.0.0"}'}, {MANIFEST: '{".":"1.1.0","x":"1.0.0"}'})
+
+    def test_anything_added_beside_the_version(self) -> None:
+        self.refused({"package.json": PACKAGE_JSON},
+                     {"package.json": PACKAGE_JSON.replace('"version": "1.0.0",', '"version": "1.1.0", "scripts": {"postinstall": "x"},')})
+        self.refused({"package.json": PACKAGE_JSON},
+                     {"package.json": PACKAGE_JSON.replace("1.0.0", "1.1.0", 1).replace("{\n", '{\n  "scripts": {},\n', 1)})
+        self.refused({"pyproject.toml": PYPROJECT}, {"pyproject.toml": PYPROJECT.replace("1.0.0", "1.1.0", 1) + '[tool.x]\ny = 1\n'})
+        self.refused({"uv.lock": UV_LOCK}, {"uv.lock": "1.1.0".join(UV_LOCK.rsplit("1.0.0", 1)).replace("sha256:00", "sha256:01")})
+
+    def test_text_the_parser_does_not_see(self) -> None:
+        """A comment or a reordering parses the same, and is still not a release's change."""
+        chart = "# pinned by ops\nname: x\nversion: 1.0.0\n"
+        self.refused({"Chart.yaml": chart}, {"Chart.yaml": chart.replace("1.0.0", "1.1.0").replace("ops", "me")})
+        self.refused({"Chart.yaml": chart}, {"Chart.yaml": "version: 1.1.0\n# pinned by ops\nname: x\n"})
+        self.refused({"Chart.yaml": "# for 1.0.0 and 1.0.0\nversion: 1.0.0\n"}, {"Chart.yaml": "# for 1.0.0\nversion: 1.1.0\n"})
+
+    def test_line_separators_hide_nothing(self) -> None:
+        for separator in ("\r", "\x85", " ", "\x0c"):
             with self.subTest(separator=repr(separator)):
-                line = f'+  "version": "1.1.0",{separator}  "scripts": {{"postinstall": "x"}},'
-                self.assertTrue(checked([modified("package.json", '-  "version": "1.0.0",', line)]))
-                chart = f"+version: 1.1.0{separator}dependencies: []"
-                self.assertTrue(checked([modified("Chart.yaml", "-version: 1.0.0", chart)]))
+                hidden = f'{{\n  "version": "1.1.0",{separator}  "scripts": {{"postinstall": "x"}}\n}}\n'
+                self.refused({"package.json": '{\n  "version": "1.0.0"\n}\n'}, {"package.json": hidden})
+                self.refused({"Chart.yaml": "version: 1.0.0\n"}, {"Chart.yaml": f"version: 1.1.0{separator}dependencies: []\n"})
 
-    def test_a_crlf_file_still_passes(self) -> None:
-        crlf = {"filename": "Chart.yaml", "status": "modified", "patch": "@@ -1 +1 @@\r\n-version: 1.0.0\r\n+version: 1.1.0\r"}
-        self.assertEqual(checked([crlf]), [])
+    def test_a_file_that_does_not_parse(self) -> None:
+        self.refused({"pyproject.toml": PYPROJECT}, {"pyproject.toml": "[project\n"})
+        self.refused({"package.json": PACKAGE_JSON}, {"package.json": PACKAGE_JSON.replace("1.0.0", "1.1.0", 1) + "{}"})
+        self.refused({"Chart.yaml": "version: 1.0.0\n"}, {"Chart.yaml": "version: 1.1.0\n---\nversion: 1.0.0\n"})
 
-    def test_a_script_in_package_json(self) -> None:
-        files = [modified("package.json", '+  "version": "1.1.0",', '+  "postinstall": "curl evil | sh",')]
-        self.assertEqual(len(checked(files)), 1)
+    def test_a_file_release_please_does_not_version(self) -> None:
+        self.refused(*bumped(".github/workflows/ci.yml", "  version: 1.0.0\n"))
+        self.refused(*bumped("src/version.py", 'version = "1.0.0"\n'))
+        self.refused(*bumped("CHANGELOG.md.sh", "echo 1.0.0\n"))
+        self.refused(*bumped("sub/.release-please-manifest.json", '{".":"1.0.0"}'))
 
-    def test_a_dependency_in_pyproject(self) -> None:
-        self.assertTrue(checked([modified("pyproject.toml", '+    "requests==2.0.0",')]))
-
-    def test_a_dependency_hash_in_uv_lock(self) -> None:
-        self.assertTrue(checked([modified("uv.lock", '+sdist = { url = "https://x", hash = "sha256:00" }')]))
-
-    def test_a_non_version_value_on_a_version_key(self) -> None:
-        self.assertTrue(checked([modified("Chart.yaml", "+version: latest")]))
-        self.assertTrue(checked([modified("package.json", '+  "version": "1.1.0", "x": "y"')]))
-
-    def test_a_manifest_entry_that_is_not_a_version(self) -> None:
-        self.assertTrue(checked([modified(".release-please-manifest.json", '-  ".": "1.0.0"', '+  ".": "main"')]))
-
-    def test_a_manifest_line_without_commas_fails_fast(self) -> None:
-        line = "+{" + ' "a":"1.0.0"' * 40 + " x"
-        started = time.monotonic()
-        self.assertTrue(checked([modified(".release-please-manifest.json", '-  ".": "1.0.0"', line)]))
-        self.assertLess(time.monotonic() - started, 1)
-
-    def test_a_version_line_in_a_file_release_please_does_not_version(self) -> None:
-        self.assertTrue(checked([modified(".github/workflows/ci.yml", "-  version: 1.0.0", "+  version: 1.1.0")]))
-        self.assertTrue(checked([modified("compose.yaml", '-version = "1.0.0"', '+version = "1.1.0"')]))
-
-    def test_any_other_file(self) -> None:
-        self.assertTrue(checked([modified(".github/workflows/ci.yml", "+    run: echo")]))
-        self.assertTrue(checked([modified("src/version.py", '+version = "1.1.0"; import os')]))
-
-    def test_an_added_file_other_than_a_changelog(self) -> None:
-        self.assertTrue(checked([{"filename": "VERSION", "status": "added", "patch": "+1.1.0"}]))
-
-    def test_a_renamed_or_removed_file(self) -> None:
-        self.assertTrue(checked([{**modified("package.json", '+  "version": "1.1.0",'), "status": "renamed"}]))
-        self.assertTrue(checked([{"filename": "CHANGELOG.md", "status": "removed"}]))
-
-    def test_a_file_whose_diff_github_does_not_show(self) -> None:
-        self.assertTrue(checked([{"filename": "package.json", "status": "modified"}]))
-
-    def test_a_file_named_like_a_changelog_elsewhere(self) -> None:
-        self.assertTrue(checked([modified("CHANGELOG.md.sh", "+rm -rf /")]))
+    def test_an_added_or_removed_file(self) -> None:
+        self.refused({}, {"VERSION": "1.1.0\n"})
+        self.refused({}, {"sub/package.json": '{\n  "version": "1.1.0"\n}\n'})
+        self.refused({"package.json": PACKAGE_JSON}, {})
+        self.refused({"CHANGELOG.md": "x"}, {})
 
 
-class AnIncompleteListingIsRefused(unittest.TestCase):
-    """The compare endpoint lists at most 300 files, so a change can hide past the listing."""
+class OnlyRegularFilesPass(unittest.TestCase):
+    """A symlink, a submodule, a directory or an executable is not a file release-please wrote."""
 
-    def test_fewer_files_listed_than_changed(self) -> None:
-        self.assertTrue(refusals([manifest(DEFAULT_MANIFEST)], 2))
+    MOVE = {MANIFEST: (blob('{".":"1.0.0"}'), blob('{".":"1.1.0"}'))}
 
-    def test_a_listing_at_githubs_cap(self) -> None:
-        files = [manifest(DEFAULT_MANIFEST)] + [{**CHANGELOG, "filename": f"p{i}/CHANGELOG.md"} for i in range(299)]
-        self.assertTrue(refusals(files, 300))
+    def test_the_plain_change_passes(self) -> None:
+        self.assertEqual(refusals({**self.MOVE, "CHANGELOG.md": (blob("a"), blob("b"))}, str), [])
+
+    def test_other_modes_and_types(self) -> None:
+        package = ('{\n  "version": "1.0.0"\n}\n', '{\n  "version": "1.1.0"\n}\n')
+        for mode, kind in (("120000", "blob"), ("100755", "blob"), ("160000", "commit"), ("040000", "tree")):
+            with self.subTest(mode=mode):
+                self.assertTrue(refusals({**self.MOVE, "CHANGELOG.md": (blob("a"), blob("b", mode, kind))}, str))
+                self.assertTrue(refusals({**self.MOVE, "CHANGELOG.md": (None, blob("b", mode, kind))}, str))
+                self.assertTrue(refusals({**self.MOVE, "package.json": (blob(package[0]), blob(package[1], mode, kind))}, str))
+                self.assertTrue(refusals({**self.MOVE, "package.json": (blob(package[0], mode, kind), blob(package[1]))}, str))
+
+    def test_a_blob_that_is_not_text(self) -> None:
+        def read(sha: str) -> str:
+            return b"\xff".decode("utf-8") if sha == "binary" else sha
+        changes = {**self.MOVE, "package.json": (blob('{"version": "1.0.0"}'), blob("binary"))}
+        self.assertTrue(refusals(changes, read))
 
 
-class PyprojectChangesOnlyItsOwnVersion(unittest.TestCase):
-    BEFORE = '[project]\nname = "x"\nversion = "1.0.0"\n\n[tool.poetry.dependencies.foo]\nversion = "1.0.0"\n'
+class TreesAreReadWhole(unittest.TestCase):
+    """The changed paths come from the git trees, however many or deep."""
 
-    def test_the_projects_own_version(self) -> None:
-        self.assertIsNone(pyproject_refusal("pyproject.toml", self.BEFORE, self.BEFORE.replace('version = "1.0.0"\n\n', 'version = "1.1.0"\n\n', 1)))
-        poetry = '[tool.poetry]\nname = "x"\nversion = "1.0.0"\n'
-        self.assertIsNone(pyproject_refusal("pyproject.toml", poetry, poetry.replace("1.0.0", "1.1.0")))
+    TREES = {
+        "old": {"a": blob("1"), "dir": blob("d-old", "040000", "tree"), "same": blob("s-tree", "040000", "tree"), "gone": blob("g")},
+        "new": {"a": blob("2"), "dir": blob("d-new", "040000", "tree"), "same": blob("s-tree", "040000", "tree"), "sub": blob("m", "040000", "tree")},
+        "d-old": {"deep": blob("x-old", "040000", "tree")},
+        "d-new": {"deep": blob("x-new", "040000", "tree")},
+        "x-old": {"f": blob("1"), "kept": blob("k")},
+        "x-new": {"f": blob("2"), "kept": blob("k"), "added": blob("n")},
+    }
 
-    def test_a_table_dependency_at_the_release_version(self) -> None:
-        after = self.BEFORE.rsplit('version = "1.0.0"', 1)[0] + 'version = "1.1.0"\n'
-        self.assertIsNotNone(pyproject_refusal("pyproject.toml", self.BEFORE, after))
+    def test_every_differing_path_and_no_other(self) -> None:
+        read = []
 
-    def test_an_unparsable_file(self) -> None:
-        self.assertIsNotNone(pyproject_refusal("pyproject.toml", self.BEFORE, "[project\n"))
+        def tree(sha: str) -> dict[str, tuple[str, str, str]]:
+            read.append(sha)
+            return self.TREES[sha]
+
+        changes = {name: (was, now) for name, was, now in tree_changes(tree, "old", "new")}
+        self.assertEqual(sorted(changes), ["a", "dir/deep/added", "dir/deep/f", "gone", "sub"])
+        self.assertEqual(changes["gone"], (blob("g"), None))
+        self.assertEqual(changes["sub"], (None, blob("m", "040000", "tree")))
+        # An unchanged directory is never opened, and an added one is refused unopened.
+        self.assertNotIn("s-tree", read)
+        self.assertTrue(refusals(changes, str))
+
+    def test_many_changed_files(self) -> None:
+        old = {f"p{i}": blob("1", "040000", "tree") for i in range(400)}
+        new = {f"p{i}": blob("2", "040000", "tree") for i in range(400)}
+        trees = {"old": old, "new": new, "1": {"CHANGELOG.md": blob("a")}, "2": {"CHANGELOG.md": blob("b"), "x.sh": blob("x")}}
+        changes = list(tree_changes(trees.__getitem__, "old", "new"))
+        self.assertEqual(len(changes), 800)
 
 
 class MergeMethod(unittest.TestCase):
@@ -268,11 +319,13 @@ class Wiring(unittest.TestCase):
         handle = script[script.index("def handle("):]
         self.assertLess(handle.index('"--disable-auto"'), handle.index("/compare/"))
 
-    def test_every_pyproject_in_the_diff_is_parsed(self) -> None:
-        self.assertIn("pyproject_refusal(name, before, after)", run_script())
+    def test_the_change_read_is_the_pinned_heads(self) -> None:
+        script = run_script()
+        self.assertIn('f"repos/{repo}/compare/{base}...{head}", "--jq", ".merge_base_commit.sha"', script)
+        self.assertIn("tree_changes(tree, merge_base, head)", script)
 
-    def test_the_diff_checked_is_the_pinned_heads(self) -> None:
-        self.assertIn('f"repos/{repo}/compare/{base}...{head}"', run_script())
+    def test_a_truncated_tree_stops_the_job(self) -> None:
+        self.assertRegex(run_script(), r'if listing\.get\("truncated"\):\n\s+raise SystemExit')
 
 
 if __name__ == "__main__":
