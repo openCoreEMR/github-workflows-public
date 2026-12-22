@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.10.1](https://github.com/openCoreEMR/github-workflows-public/compare/1.10.0...1.10.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **release-please-auto-merge:** judge a PR at its settled branch head ([08ebf0a](https://github.com/openCoreEMR/github-workflows-public/commit/08ebf0a135d4d46439bbd94284ee8bd235b43090))
+
 ## [1.10.0](https://github.com/openCoreEMR/github-workflows-public/compare/1.9.0...1.10.0) (2026-12-18)
 
 
