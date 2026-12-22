@@ -360,6 +360,25 @@ jobs:
               return subprocess.run(["gh", *args], env=env, stdout=subprocess.PIPE, text=True, check=True).stdout
 
 
+          def settled_head(repo: str, number: int, branch: str, listed: str, token: str) -> str | None:
+              """The PR's head once GitHub's PR record matches its branch, or None if it never does.
+
+              A push moves the branch at once, but the PR record follows later. On
+              2026-12-22 a run that started 12 seconds after a CHANGELOG formatter's
+              push read the pre-push head from both the listing and the live
+              re-read, and queued it. A PR head equal to the branch read in the
+              same poll is no older than this run.
+              """
+              head = listed
+              for _ in range(SETTLE_POLLS):
+                  tip = gh(token, "api", f"repos/{repo}/git/ref/heads/{branch}", "--jq", ".object.sha").strip()
+                  if head == tip:
+                      return head
+                  time.sleep(SETTLE_SECONDS)
+                  head = str(json.loads(gh(token, "pr", "view", str(number), "-R", repo, "--json", "headRefOid"))["headRefOid"])
+              return None
+
+
           def merge_state(repo: str, number: int, token: str) -> tuple[bool, str]:
               """Whether the base branch queues merges, and GitHub's merge state once it settles."""
               owner, name = repo.split("/")
@@ -426,7 +445,6 @@ jobs:
                      actions_token: str) -> bool:
               """Approve and merge one release-branch PR; False when it must not merge."""
               number = int(str(pull["number"]))
-              head = str(pull["headRefOid"])
               author = pull.get("author")
               login = author.get("login") if isinstance(author, Mapping) else None
               if login != app_login:
@@ -438,6 +456,10 @@ jobs:
               # entry would restart its checks on every run.
               if pull.get("autoMergeRequest"):
                   gh(app_token, "pr", "merge", str(number), "-R", repo, "--disable-auto")
+              head = settled_head(repo, number, str(pull["headRefName"]), str(pull["headRefOid"]), app_token)
+              if head is None:
+                  print(f"::notice::#{number}: the PR has not caught up with a push to its branch; the next run judges it")
+                  return True
               # What the head pinned above changes since it left the base branch,
               # read from the two git trees, not from a diff listing.
               merge_base = gh(app_token, "api", f"repos/{repo}/compare/{base}...{head}", "--jq", ".merge_base_commit.sha").strip()

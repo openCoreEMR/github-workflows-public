@@ -417,10 +417,11 @@ class ARefusedPrIsDisarmed(unittest.TestCase):
 class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
     """`handle` and `contained` against a faked GitHub: who is asked for what, and when nothing is."""
 
-    PULL = {"number": 7, "headRefOid": "h1", "author": {"login": "app/release"}, "autoMergeRequest": None}
+    PULL = {"number": 7, "headRefName": "release-please--branches--main", "headRefOid": "h1",
+            "author": {"login": "app/release"}, "autoMergeRequest": None}
 
     def run_job(self, new_files: dict[str, str], *, live: tuple[str, str] = ("main", "h1"), fail: str = "",
-                truncated: bool = False, queued: bool = False) -> tuple[bool, list[tuple[str, ...]]]:
+                truncated: bool = False, queued: bool = False, tip: str = "h1") -> tuple[bool, list[tuple[str, ...]]]:
         import base64
         import json
         import subprocess
@@ -437,6 +438,8 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
             line = " ".join(args)
             if fail and fail in line:
                 raise subprocess.CalledProcessError(1, "gh")
+            if "/git/ref/heads/" in line:
+                return tip + "\n"
             if "/compare/" in line:
                 return "mb\n"
             if "/git/trees/" in line:
@@ -454,13 +457,14 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
                 return json.dumps({"data": {"repository": {"pullRequest": {"isMergeQueueEnabled": False, "mergeStateStatus": "CLEAN"}}}})
             return ""
 
-        original = SCRIPT["gh"]
+        originals = {name: SCRIPT[name] for name in ("gh", "time")}
         SCRIPT["gh"] = gh
+        SCRIPT["time"] = type("time", (), {"sleep": staticmethod(lambda seconds: None)})
         try:
             with __import__("contextlib").redirect_stdout(__import__("io").StringIO()):
                 return SCRIPT["contained"]("o/r", "main", self.PULL, "app/release", "app", "actions"), calls
         finally:
-            SCRIPT["gh"] = original
+            SCRIPT.update(originals)
 
     RELEASE = {MANIFEST: '{".":"1.1.0"}', "CHANGELOG.md": "# Changelog\n## 1.1.0", "package.json": "[]"}
 
@@ -492,6 +496,19 @@ class TheJobActsOnlyOnWhatItJudged(unittest.TestCase):
                 passed, calls = self.run_job(self.RELEASE, live=live)
                 self.assertFalse(passed)
                 self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+
+    def test_a_pr_record_behind_its_branch_is_neither_approved_nor_merged(self) -> None:
+        """GitHub can still list the pre-push head after a push (seen 2026-12-22)."""
+        passed, calls = self.run_job(self.RELEASE, tip="h2")
+        self.assertTrue(passed)
+        self.assertEqual(self.approvals(calls) + self.merges(calls), [])
+
+    def test_a_pr_record_that_catches_up_is_judged_at_the_branch_head(self) -> None:
+        passed, calls = self.run_job(self.RELEASE, live=("main", "h2"), tip="h2")
+        self.assertTrue(passed)
+        (approval,), (merge,) = self.approvals(calls), self.merges(calls)
+        self.assertIn("commit_id=h2", approval)
+        self.assertEqual(merge[-2:], ("--match-head-commit", "h2"))
 
     def test_a_pr_the_job_cannot_read_is_taken_out_of_the_queue(self) -> None:
         for broken in ({"fail": "/compare/"}, {"fail": "/git/trees/"}, {"truncated": True}):
